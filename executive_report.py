@@ -1,23 +1,28 @@
-"""Relatório Executivo Visual (3 Gráficos Compostos + Bullets Auditados) em PDF.
+"""Relatório Executivo Visual (Descobertas Unificadas no Topo + Gráficos) em PDF.
 
 Princípios do spreadsheet-intelligence2:
 - Envia à IA APENAS `report.to_report_dict()` (estatísticas limpas dos dados, sem ruído
   estrutural da planilha como nulos, conversões ou linhas duplicadas).
-- Proíbe recomendações de limpeza/formatação de planilha no texto; foca estritamente
-  nas conclusões de negócio inferidas a partir dos dados.
-- Texto enxuto e direto (máximo 3 bullets de síntese + 3 a 5 bullets de inferência),
-  dando protagonismo aos 3 gráficos compostos em alta resolução (180 DPI, 0 tokens).
-- Audita numericamente 100% dos valores citados pela IA contra o JSON de origem.
+- Proíbe recomendações de limpeza/formatação de planilha e proíbe citar colunas vazias de
+  contexto; exige nomear as categorias dominantes e seus pesos reais.
+- Unifica síntese e inferências em um único bloco coeso no topo da Página 1 (antes dos
+  gráficos), seguido pelos gráficos que endossam as descobertas.
+- Fidelidade numérica e de entidade determinística: a IA retorna frases-template com
+  placeholders (`{v1}`, `{v2}`) + referências exatas ao JSON (`caminho_json`, `entidade`,
+  `formato`), e o código Python valida a posse do dado pela entidade citada, extrai o
+  valor real e formata no padrão pt-BR sem inventar unidades físicas/monetárias.
 """
 from __future__ import annotations
 
 import io
 import json
+import math
 import os
 import re
 import tempfile
+import unicodedata
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import matplotlib
 matplotlib.use("Agg")
@@ -34,77 +39,158 @@ from analyzer import AnalysisReport
 
 load_dotenv()
 
+ReferenceFormat = Literal["quantidade", "percentual", "inteiro"]
+
 
 class ExecutiveReportError(Exception):
     """Erro ao gerar ou validar o relatório executivo."""
 
 
-class DataInsightItem(BaseModel):
-    titulo: str = Field(description="Título curto (3 a 6 palavras) da conclusão.")
-    inferencia: str = Field(
+class MetricReference(BaseModel):
+    id: str = Field(
+        description="Identificador curto do placeholder usado no texto (ex.: 'v1', 'v2')."
+    )
+    caminho_json: str = Field(
         description=(
-            "Frase direta (máximo 22 palavras) explicando o padrão observado nos dados "
-            "e citando exatamente os números presentes no JSON."
+            "Caminho exato até o campo numérico no JSON usando pontos e colchetes "
+            "(ex.: 'indicadores.metricas[0].total', "
+            "'indicadores.por_categoria[0].principais[0].participacao_percentual', "
+            "'indicadores.serie_temporal.variacao_ultimo_periodo_percentual', "
+            "'resumo.registros')."
         )
     )
-    valores_citados: list[float] = Field(
+    entidade: str | None = Field(
+        default=None,
+        description=(
+            "Nome exato da entidade dona deste número no mesmo objeto do JSON, quando existir: "
+            "valor de 'categoria' (em principais), 'coluna' (em metricas/por_categoria/anomalias_dados), "
+            "ou 'periodo' (em periodos/razao_valor_comparativo). Use null apenas para campos globais sem entidade."
+        ),
+    )
+    formato: ReferenceFormat = Field(
+        default="quantidade",
+        description=(
+            "'quantidade' para totais, médias, volumes ou valores numéricos; "
+            "'percentual' para participações, taxas ou variações percentuais (adiciona '%'); "
+            "'inteiro' para contagens de registros ou categorias."
+        ),
+    )
+
+
+class ExecutiveFindingItem(BaseModel):
+    titulo: str = Field(
+        description="Rótulo executivo curto (2 a 5 palavras) da descoberta."
+    )
+    texto_template: str = Field(
+        description=(
+            "Frase objetiva (máximo 28 palavras) usando placeholders '{id}' (ex.: '{v1}') para TODOS os "
+            "números citados, nomeando explicitamente as categorias/períodos relevantes."
+        )
+    )
+    referencias: list[MetricReference] = Field(
         default_factory=list,
-        description="Lista exata dos valores numéricos literais do JSON citados nesta inferência.",
+        description="Lista exata das referências ao JSON que preenchem os placeholders de `texto_template`.",
     )
 
 
 class ExecutiveReportContent(BaseModel):
     titulo_relatorio: str = Field(description="Título executivo objetivo da análise.")
-    sintese_bullets: list[str] = Field(
+    descobertas: list[ExecutiveFindingItem] = Field(
         description=(
-            "Máximo de 3 bullet points curtos (1 frase cada) resumindo o desempenho geral, "
-            "o principal destaque e a principal concentração/variação dos dados."
+            "Lista única e coesa de 4 a 6 descobertas principais (síntese geral + concentração por categorias + "
+            "variações/destaques), exibida no topo do relatório antes dos gráficos."
         )
-    )
-    inferencias: list[DataInsightItem] = Field(
-        description="Entre 3 e 5 inferências objetivas extraídas diretamente dos indicadores."
     )
 
 
 class AuditedExecutiveReport(BaseModel):
     conteudo: ExecutiveReportContent
+    descobertas_renderizadas: list[dict[str, str]] = Field(
+        default_factory=list,
+        description="Lista de {'titulo': ..., 'texto': ...} já com os valores interpolados e formatados em pt-BR.",
+    )
     auditoria_aprovada: bool
-    numeros_nao_encontrados: list[float]
+    numeros_nao_encontrados: list[float] = Field(default_factory=list)
+    problemas_auditoria: list[str] = Field(default_factory=list)
 
 
 REPORT_SYSTEM_PROMPT = """Você é um analista sênior de Business Intelligence redigindo um relatório executivo conciso.
-Receba o JSON de estatísticas limpas (`to_report_dict`) e produza conclusões diretas sobre os dados.
+Receba o JSON de estatísticas limpas (`to_report_dict`) e produza uma lista única de 4 a 6 descobertas principais que serão exibidas no topo da Página 1 (antes dos gráficos).
 
 Regras estritas:
-1. ZERO texto corrido longo: escreva apenas bullets curtos, diretos e orientados à decisão.
+1. Bloco único e coeso (4 a 6 descobertas): cubra, nesta ordem lógica:
+   - Desempenho geral da métrica principal (total ou média e volume de registros);
+   - Concentração e liderança nas principais dimensões categóricas (citando as categorias líderes e seus pesos);
+   - Comportamento temporal / variação recente (quando houver série temporal válida) ou destaque comparativo.
 2. ZERO dicas estruturais de planilha: NUNCA comente sobre nulos, formatação de células, cabeçalhos, linhas duplicadas ou qualidade da extração. Fale exclusivamente sobre o comportamento dos dados de negócio.
-3. Fidelidade numérica absoluta: cite APENAS valores que existam literalmente no JSON recebido (não faça contas mentais extras nem some itens por conta própria; use `concentracao_top2_percentual` ou `concentracao_top3_percentual` se quiser citar concentração).
-4. Respeite o tipo de agregação: se `operacao` for 'media', refira-se sempre à média (nunca chame média de 'total').
-5. Série temporal: "último período" é SEMPRE `ultimo_periodo_com_dado`, comparado a `periodo_anterior_com_dado`. Nunca contraponha o `valor_comparativo` de um período à variação de outro período.
-6. Se `ordem_suspeita` for true ou `lacunas_internas` > 0, NÃO conclua nada sobre tendência, pico ou vale temporal.
+3. Concentração com nomes reais das categorias (NUNCA cite apenas nomes de colunas):
+   - PROIBIDO escrever frases genéricas como "O volume está altamente concentrado em COLUNA_A e COLUNA_B" ou "Top 2 de Categoria somam X%".
+   - OBRIGATÓRIO citar as categorias dominantes (`principais[i].categoria`) e seus pesos individuais (`principais[i].participacao_percentual`) ou valores (`principais[i].valor`).
+   - Exemplo de padrão esperado: "Alta concentração em Categoria X ({v1} do total) e nos itens Categoria Y ({v2}) e Categoria Z ({v3})".
+4. Referências determinísticas ao JSON (ZERO números soltos no texto):
+   - NUNCA escreva valores numéricos diretamente em `texto_template` (exceto rótulos exatos de período ou nomes de categoria que já contenham dígitos, como '2026-11').
+   - Para TODO número citado, insira um placeholder `{v1}`, `{v2}`, ... em `texto_template` e declare a referência correspondente em `referencias` com:
+     * `caminho_json`: caminho exato no JSON (ex.: `indicadores.por_categoria[0].principais[0].participacao_percentual`);
+     * `entidade`: nome exato da entidade dona do número no mesmo objeto JSON (`categoria`, `coluna` ou `periodo`);
+     * `formato`: `'quantidade'`, `'percentual'` ou `'inteiro'`.
+   - O código Python validará se `entidade` corresponde ao objeto apontado por `caminho_json` e formatará os números automaticamente no padrão pt-BR (não inclua símbolos de moeda ou unidades inventadas).
+5. Respeite o tipo de agregação: se `operacao` for 'media', refira-se sempre à média (nunca chame média de 'total').
+6. Série temporal: "último período" é SEMPRE `ultimo_periodo_com_dado`, comparado a `periodo_anterior_com_dado`. Se `ordem_suspeita` for true ou `lacunas_internas` > 0, NÃO conclua nada sobre tendência, pico ou vale temporal.
 7. Para relacionar valor e comparativo use somente `razao_valor_comparativo` (já calculada)."""
 
 
-def _collect_numbers_from_json(obj: Any, bucket: set[float]) -> None:
-    if isinstance(obj, bool) or obj is None:
-        return
-    if isinstance(obj, str):  # anos/rótulos de período também são citáveis
-        bucket.update(_numbers_in_text(obj))
-        return
-    if isinstance(obj, (int, float)):
-        bucket.add(round(float(obj), 4))
-        bucket.add(round(float(obj), 2))
-        bucket.add(round(float(obj), 1))
-        return
-    if isinstance(obj, dict):
-        for v in obj.values():
-            _collect_numbers_from_json(v, bucket)
-    elif isinstance(obj, (list, tuple)):
-        for item in obj:
-            _collect_numbers_from_json(item, bucket)
+# ---------------------------------------------------------------------------
+# Formatação pt-BR Determinística (sem inventar unidades físicas/monetárias)
+# ---------------------------------------------------------------------------
+def format_pt_br_value(val: float, fmt: ReferenceFormat = "quantidade") -> str:
+    """Formata um número no padrão pt-BR conforme o tipo da variável, sem inventar unidades."""
+    num = float(val)
+    if abs(num) < 1e-12:
+        num = 0.0
+
+    if fmt == "percentual":
+        if num != 0.0 and abs(num) < 0.1:
+            return f"{num:.2f}".replace(".", ",") + "%"
+        return f"{num:.1f}".replace(".", ",") + "%"
+
+    if fmt == "inteiro":
+        return f"{int(round(num)):,}".replace(",", ".")
+
+    # fmt == "quantidade"
+    abs_v = abs(num)
+    if abs_v >= 1_000_000_000:
+        scaled = num / 1_000_000_000
+        unit = "bilhão" if abs(scaled) < 2.0 else "bilhões"
+        formatted = f"{scaled:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+        return f"{formatted} {unit}"
+
+    if abs_v >= 1_000_000:
+        scaled = num / 1_000_000
+        decimals = 2 if abs(scaled) < 10.0 else 1
+        formatted = f"{scaled:,.{decimals}f}".replace(",", "X").replace(".", ",").replace("X", ".")
+        return f"{formatted}M"
+
+    if abs(num - round(num)) < 1e-9:
+        return f"{int(round(num)):,}".replace(",", ".")
+
+    if abs_v >= 1.0:
+        return f"{num:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+
+    trimmed = f"{num:.4f}".rstrip("0").rstrip(".")
+    return trimmed.replace(".", ",")
 
 
+# ---------------------------------------------------------------------------
+# Resolução Determinística de Caminhos JSON & Auditoria de Entidade
+# ---------------------------------------------------------------------------
+_PATH_TOKEN_RE = re.compile(r"([^\.\[\]]+)|\[(\d+)\]")
+_PLACEHOLDER_RE = re.compile(r"\{([a-zA-Z0-9_]+)\}")
 _NUM_IN_TEXT_RE = re.compile(r"(?<![\w/-])[-+]?\d+(?:[.,]\d+)?(?:\s?%)?(?![\w/-])")
+
+
+def _norm_entity(text: Any) -> str:
+    s = unicodedata.normalize("NFKC", str(text)).strip().lower()
+    return re.sub(r"\s+", " ", s)
 
 
 def _numbers_in_text(text: str) -> list[float]:
@@ -117,30 +203,217 @@ def _numbers_in_text(text: str) -> list[float]:
     return out
 
 
-def _audit_report_numbers(
-    content: ExecutiveReportContent, report_payload: dict[str, Any]
-) -> tuple[bool, list[float]]:
-    allowed: set[float] = set()
-    _collect_numbers_from_json(report_payload, allowed)
+def _collect_string_labels(obj: Any, bucket: set[str]) -> None:
+    if isinstance(obj, str):
+        s = obj.strip()
+        if s:
+            bucket.add(s)
+        return
+    if isinstance(obj, dict):
+        for v in obj.values():
+            _collect_string_labels(v, bucket)
+    elif isinstance(obj, (list, tuple)):
+        for item in obj:
+            _collect_string_labels(item, bucket)
 
-    # Audita o texto ESCRITO (síntese + inferências), não só a lista autodeclarada pela IA.
-    to_check: list[float] = []
-    for bullet in content.sintese_bullets:
-        to_check.extend(_numbers_in_text(bullet))
-    for item in content.inferencias:
-        to_check.extend(_numbers_in_text(item.inferencia))
-        to_check.extend(float(n) for n in item.valores_citados)
 
-    missing: list[float] = []
-    for val in to_check:
-        candidates = {round(val, 4), round(val, 2), round(val, 1), round(abs(val), 2)}
-        if not any(
-            any(abs(c - a) <= max(0.05, abs(a) * 0.005) for a in allowed) for c in candidates
-        ):
-            if val not in missing:
-                missing.append(val)
+def _resolve_json_path(
+    payload: dict[str, Any], path: str
+) -> tuple[float, list[dict[str, Any]], list[int]]:
+    """Navega em `payload` seguindo `caminho_json` e retorna (valor_numerico, dicts_ancestrais, indices_lista)."""
+    clean = path.strip()
+    if clean.startswith("$"):
+        clean = clean[1:]
+    clean = clean.lstrip(".")
+    if not clean:
+        raise ValueError("Caminho JSON vazio.")
 
-    return len(missing) == 0, missing
+    pos = 0
+    tokens: list[tuple[str, str | int]] = []
+    while pos < len(clean):
+        if clean[pos] == ".":
+            pos += 1
+            if pos >= len(clean) or clean[pos] == ".":
+                raise ValueError(f"Sintaxe inválida no caminho JSON: '{path}'.")
+            continue
+        m = _PATH_TOKEN_RE.match(clean, pos)
+        if not m:
+            raise ValueError(f"Token inválido em '{path}' na posição {pos}.")
+        if m.group(1) is not None:
+            tokens.append(("key", m.group(1)))
+        else:
+            tokens.append(("idx", int(m.group(2))))
+        pos = m.end()
+
+    curr: Any = payload
+    ancestors: list[dict[str, Any]] = []
+    list_indices: list[int] = []
+    for kind, tok in tokens:
+        if kind == "key":
+            if not isinstance(curr, dict) or tok not in curr:
+                raise KeyError(f"Campo '{tok}' não encontrado em '{path}'.")
+            ancestors.append(curr)
+            curr = curr[tok]
+        else:
+            if not isinstance(curr, (list, tuple)) or not (0 <= int(tok) < len(curr)):
+                raise IndexError(f"Índice [{tok}] fora dos limites em '{path}'.")
+            list_indices.append(int(tok))
+            curr = curr[int(tok)]
+
+    if isinstance(curr, bool) or curr is None or not isinstance(curr, (int, float)):
+        raise TypeError(f"O destino de '{path}' não é numérico ({type(curr).__name__}).")
+    val = float(curr)
+    if math.isnan(val) or math.isinf(val):
+        raise ValueError(f"Valor inválido (NaN/Inf) em '{path}'.")
+    return val, ancestors, list_indices
+
+
+def _verify_entity_binding(
+    ref: MetricReference,
+    sentence_template: str,
+    ancestors: list[dict[str, Any]],
+    list_indices: list[int],
+) -> str | None:
+    """Verifica se o nó JSON apontado realmente pertence à entidade citada na frase."""
+    parent = ancestors[-1] if ancestors else {}
+    norm_sentence = _norm_entity(sentence_template)
+
+    # Caso 1: Matriz cruzada (cruzamento_dimensoes.matriz[r][c])
+    if "matriz" in parent and "linhas" in parent and "colunas" in parent and len(list_indices) >= 2:
+        r_idx, c_idx = list_indices[-2], list_indices[-1]
+        linhas = parent.get("linhas", [])
+        colunas = parent.get("colunas", [])
+        if 0 <= r_idx < len(linhas) and 0 <= c_idx < len(colunas):
+            r_ent, c_ent = str(linhas[r_idx]), str(colunas[c_idx])
+            if ref.entidade:
+                norm_decl = _norm_entity(ref.entidade)
+                if _norm_entity(r_ent) not in norm_decl and _norm_entity(c_ent) not in norm_decl:
+                    return (
+                        f"Referência '{{{ref.id}}}' ({ref.caminho_json}) corresponde a "
+                        f"'{r_ent}' × '{c_ent}', não a '{ref.entidade}'."
+                    )
+            if _norm_entity(r_ent) not in norm_sentence and _norm_entity(c_ent) not in norm_sentence:
+                return (
+                    f"Referência '{{{ref.id}}}' pertence ao cruzamento '{r_ent}' × '{c_ent}', "
+                    "não citado na frase."
+                )
+        return None
+
+    # Caso 2: Objeto de categoria, período ou coluna
+    entity_key: str | None = None
+    actual_entity: str | None = None
+    for candidate_key in ("categoria", "periodo", "coluna"):
+        if candidate_key in parent and parent[candidate_key] is not None:
+            entity_key = candidate_key
+            actual_entity = str(parent[candidate_key])
+            break
+
+    if entity_key is not None and actual_entity is not None:
+        if ref.entidade is not None and ref.entidade.strip() != "":
+            if _norm_entity(ref.entidade) != _norm_entity(actual_entity):
+                return (
+                    f"Referência '{{{ref.id}}}' ({ref.caminho_json}) pertence a "
+                    f"{entity_key}='{actual_entity}', não a '{ref.entidade}'."
+                )
+        if entity_key in ("categoria", "periodo") and _norm_entity(actual_entity) not in norm_sentence:
+            return (
+                f"Referência '{{{ref.id}}}' pertence a {entity_key}='{actual_entity}', "
+                "que não está mencionada na frase."
+            )
+        return None
+
+    # Caso 3: Objeto sem chave direta de entidade (ex.: resumo ou serie_temporal raiz)
+    if ref.entidade is not None and ref.entidade.strip() != "":
+        allowed_meta = {
+            _norm_entity(v)
+            for v in parent.values()
+            if isinstance(v, str) and v.strip() != ""
+        }
+        if allowed_meta and _norm_entity(ref.entidade) not in allowed_meta:
+            return (
+                f"Referência '{{{ref.id}}}' ({ref.caminho_json}) declarou entidade='{ref.entidade}', "
+                "incompatível com o escopo do campo no JSON."
+            )
+
+    return None
+
+
+def _resolve_and_audit_findings(
+    content: ExecutiveReportContent,
+    report_payload: dict[str, Any],
+) -> tuple[list[dict[str, str]], bool, list[float], list[str]]:
+    """Interpola os placeholders a partir do JSON e audita caminho, entidade e ausência de chutes."""
+    rendered: list[dict[str, str]] = []
+    problems: list[str] = []
+    ungrounded_numbers: list[float] = []
+
+    known_labels: set[str] = set()
+    _collect_string_labels(report_payload, known_labels)
+    sorted_labels = sorted(known_labels, key=len, reverse=True)
+
+    for idx, item in enumerate(content.descobertas, start=1):
+        ref_map: dict[str, MetricReference] = {}
+        for ref in item.referencias:
+            if ref.id in ref_map:
+                problems.append(
+                    f"Descoberta {idx}: identificador de referência duplicado '{{{ref.id}}}'."
+                )
+            ref_map[ref.id] = ref
+
+        placeholders_in_text = _PLACEHOLDER_RE.findall(item.texto_template)
+        for ph in placeholders_in_text:
+            if ph not in ref_map:
+                problems.append(
+                    f"Descoberta {idx}: placeholder '{{{ph}}}' usado no texto sem referência declarada."
+                )
+
+        resolved_strings: dict[str, str] = {}
+        for ref_id, ref in ref_map.items():
+            if ref_id not in placeholders_in_text:
+                problems.append(
+                    f"Descoberta {idx}: referência '{{{ref_id}}}' declarada mas não utilizada no texto."
+                )
+            try:
+                num_val, ancestors, list_indices = _resolve_json_path(
+                    report_payload, ref.caminho_json
+                )
+            except (ValueError, KeyError, IndexError, TypeError) as exc:
+                problems.append(f"Descoberta {idx} ('{{{ref_id}}}'): {exc}")
+                continue
+
+            binding_err = _verify_entity_binding(
+                ref, item.texto_template, ancestors, list_indices
+            )
+            if binding_err:
+                problems.append(f"Descoberta {idx}: {binding_err}")
+                continue
+
+            resolved_strings[ref_id] = format_pt_br_value(num_val, ref.formato)
+
+        # Verifica se a IA inseriu números literais soltos fora dos placeholders e rótulos conhecidos
+        stripped_template = _PLACEHOLDER_RE.sub(" ", item.texto_template)
+        for lbl in sorted_labels:
+            if any(ch.isdigit() for ch in lbl):
+                stripped_template = stripped_template.replace(lbl, " ")
+        for stray in _numbers_in_text(stripped_template):
+            if stray not in ungrounded_numbers:
+                ungrounded_numbers.append(stray)
+            problems.append(
+                f"Descoberta {idx}: número literal '{stray}' escrito diretamente no texto sem referência ao JSON."
+            )
+
+        def _replace_match(m: re.Match[str]) -> str:
+            key = m.group(1)
+            return resolved_strings.get(key, f"[{key}]")
+
+        final_text = _PLACEHOLDER_RE.sub(_replace_match, item.texto_template)
+        rendered.append({"titulo": item.titulo.strip(), "texto": final_text.strip()})
+
+    if not content.descobertas:
+        problems.append("Nenhuma descoberta executiva retornada pela IA.")
+
+    approved = len(problems) == 0 and len(ungrounded_numbers) == 0
+    return rendered, approved, ungrounded_numbers, problems
 
 
 def generate_executive_report(
@@ -149,7 +422,7 @@ def generate_executive_report(
     model: str | None = None,
     api_key: str | None = None,
 ) -> AuditedExecutiveReport:
-    """Gera insights executivos enxutos a partir do JSON limpo e audita os números citados."""
+    """Gera descobertas executivas unificadas, resolve valores do JSON e audita entidades."""
     resolved_model = (model or os.getenv("OPENAI_MODEL", "gpt-5.4-mini")).strip()
     if client is None:
         resolved_key = (api_key or os.getenv("OPENAI_API_KEY", "")).strip()
@@ -161,7 +434,7 @@ def generate_executive_report(
 
     payload = report.to_report_dict()
     user_prompt = (
-        "Gere o relatório executivo conciso com base exclusivamente nestes indicadores:\n"
+        "Gere o relatório executivo unificado com base exclusivamente nestes indicadores:\n"
         + json.dumps(payload, ensure_ascii=False, indent=2)
     )
 
@@ -194,31 +467,41 @@ def generate_executive_report(
             "A IA não retornou um relatório estruturado válido."
         )
 
-    approved, missing = _audit_report_numbers(parsed, payload)
+    rendered, approved, ungrounded, problems = _resolve_and_audit_findings(
+        parsed, payload
+    )
     return AuditedExecutiveReport(
         conteudo=parsed,
+        descobertas_renderizadas=rendered,
         auditoria_aprovada=approved,
-        numeros_nao_encontrados=missing,
+        numeros_nao_encontrados=ungrounded,
+        problemas_auditoria=problems,
     )
 
 
 def format_executive_report_markdown(audited: AuditedExecutiveReport) -> str:
-    """Formata o relatório enxuto em Markdown para exibição na interface."""
+    """Formata o relatório unificado em Markdown para exibição na interface."""
     c = audited.conteudo
-    lines = [f"### {c.titulo_relatorio}", "", "**Síntese dos Dados**"]
-    for b in c.sintese_bullets[:3]:
-        lines.append(f"- {b}")
-    lines.extend(["", "**Principais Inferências**"])
-    for item in c.inferencias[:5]:
-        lines.append(f"- **{item.titulo}:** {item.inferencia}")
+    items = audited.descobertas_renderizadas or [
+        {"titulo": d.titulo, "texto": d.texto_template} for d in c.descobertas
+    ]
+    lines = [
+        f"### {c.titulo_relatorio}",
+        "",
+        "**Principais Descobertas & Síntese Executiva**",
+    ]
+    for item in items[:6]:
+        lines.append(f"- **{item['titulo']}:** {item['texto']}")
     return "\n".join(lines)
 
 
 # ---------------------------------------------------------------------------
-# Geração Local dos 3 Gráficos Compostos Orientados aos Dados (0 tokens)
+# Geração Local dos Gráficos Orientados aos Dados (0 tokens)
 # ---------------------------------------------------------------------------
 def _fmt_short(val: float) -> str:
     abs_v = abs(val)
+    if abs_v >= 1_000_000_000:
+        return f"{val / 1_000_000_000:,.2f}B".replace(",", "X").replace(".", ",").replace("X", ".")
     if abs_v >= 1_000_000:
         return f"{val / 1_000_000:,.1f}M".replace(",", "X").replace(".", ",").replace("X", ".")
     if abs_v >= 1_000:
@@ -285,7 +568,6 @@ def _build_legacy_charts(report: AnalysisReport) -> list[tuple[str, bytes]]:
             else None
         )
 
-        # Calcula variação % período a período apenas entre pontos válidos consecutivos
         pct_changes: list[float] = [np.nan]
         for idx in range(1, len(vals)):
             prev_v, curr_v = vals[idx - 1], vals[idx]
@@ -297,7 +579,12 @@ def _build_legacy_charts(report: AnalysisReport) -> list[tuple[str, bytes]]:
         has_changes = any(not np.isnan(x) for x in pct_changes)
         if has_changes and len(labels) >= 2:
             fig, (ax_top, ax_bot) = plt.subplots(
-                2, 1, figsize=(8.4, 3.8), dpi=180, sharex=True, gridspec_kw={"height_ratios": [2.2, 1]}
+                2,
+                1,
+                figsize=(8.4, 3.8),
+                dpi=180,
+                sharex=True,
+                gridspec_kw={"height_ratios": [2.2, 1]},
             )
         else:
             fig, ax_top = plt.subplots(figsize=(8.4, 3.0), dpi=180)
@@ -350,8 +637,13 @@ def _build_legacy_charts(report: AnalysisReport) -> list[tuple[str, bytes]]:
         ax_top.spines["right"].set_visible(False)
         ax_top.yaxis.set_major_formatter(_SHORT_FMT)
         ax_top.margins(y=0.14)
-        ax_top.legend(  # fora da área de dados: nunca sobre pontos/rótulos
-            frameon=False, fontsize=8, loc="lower left", bbox_to_anchor=(0.0, 1.0), ncol=2, borderaxespad=0.1
+        ax_top.legend(
+            frameon=False,
+            fontsize=8,
+            loc="lower left",
+            bbox_to_anchor=(0.0, 1.0),
+            ncol=2,
+            borderaxespad=0.1,
         )
 
         if ax_bot is not None:
@@ -405,7 +697,7 @@ def _build_legacy_charts(report: AnalysisReport) -> list[tuple[str, bytes]]:
             for bar, v, sh in zip(bars, vals, shares):
                 lbl = _fmt_short(v)
                 if sh is not None:
-                    lbl += f" ({sh:.1f}%)"
+                    lbl += f" ({sh:.1f}%)".replace(".", ",")
                 ax.text(
                     v + (max_val * 0.02 if max_val > 0 else 0.05),
                     bar.get_y() + bar.get_height() / 2,
@@ -466,7 +758,8 @@ def _build_legacy_charts(report: AnalysisReport) -> list[tuple[str, bytes]]:
                 )
 
         ax.set_title(
-            f"Composição Cruzada (Top {len(row_labels)} × Top {len(col_labels)}): {cross['dimensao_linhas']} × {cross['dimensao_colunas']} ({cross['operacao']} de {cross['metrica']})",
+            f"Composição Cruzada (Top {len(row_labels)} × Top {len(col_labels)}): "
+            f"{cross['dimensao_linhas']} × {cross['dimensao_colunas']} ({cross['operacao']} de {cross['metrica']})",
             loc="left",
             color="#0F172A",
             pad=10,
@@ -520,10 +813,32 @@ def _build_legacy_charts(report: AnalysisReport) -> list[tuple[str, bytes]]:
             vals = df_clean[primary_col].dropna().astype(float)
             if len(vals) >= 4:
                 fig, ax = plt.subplots(figsize=(8.4, 2.8), dpi=180)
-                ax.hist(vals, bins=min(20, max(5, len(vals) // 3)), color="#2563EB", alpha=0.85, edgecolor="white")
-                ax.axvline(vals.median(), color="#DC2626", linestyle="--", linewidth=1.4, label=f"Mediana: {_fmt_short(vals.median())}")
-                ax.axvline(vals.mean(), color="#D97706", linestyle=":", linewidth=1.4, label=f"Média: {_fmt_short(vals.mean())}")
-                ax.set_title(f"Distribuição de Frequência — {primary_col}", loc="left", color="#0F172A")
+                ax.hist(
+                    vals,
+                    bins=min(20, max(5, len(vals) // 3)),
+                    color="#2563EB",
+                    alpha=0.85,
+                    edgecolor="white",
+                )
+                ax.axvline(
+                    vals.median(),
+                    color="#DC2626",
+                    linestyle="--",
+                    linewidth=1.4,
+                    label=f"Mediana: {_fmt_short(vals.median())}",
+                )
+                ax.axvline(
+                    vals.mean(),
+                    color="#D97706",
+                    linestyle=":",
+                    linewidth=1.4,
+                    label=f"Média: {_fmt_short(vals.mean())}",
+                )
+                ax.set_title(
+                    f"Distribuição de Frequência — {primary_col}",
+                    loc="left",
+                    color="#0F172A",
+                )
                 ax.legend(frameon=False, fontsize=8)
                 ax.spines["top"].set_visible(False)
                 ax.spines["right"].set_visible(False)
@@ -537,7 +852,7 @@ def _build_legacy_charts(report: AnalysisReport) -> list[tuple[str, bytes]]:
 
 
 # ---------------------------------------------------------------------------
-# Exportação PDF (Foco Visual: KPIs + Síntese Curta + 3 Gráficos + Bullets)
+# Exportação PDF (KPIs -> Descobertas Unificadas no Topo -> Gráficos)
 # ---------------------------------------------------------------------------
 def _pdf_safe_text(text: str) -> str:
     replacements = {
@@ -563,7 +878,7 @@ def generate_executive_report_pdf(
     audited: AuditedExecutiveReport,
     report: AnalysisReport | None = None,
 ) -> bytes:
-    """Gera o PDF executivo orientado a gráficos e conclusões concisas."""
+    """Gera o PDF executivo com bloco único de descobertas no topo seguido pelos gráficos."""
     c = audited.conteudo
     pdf = FPDF(orientation="P", unit="mm", format="A4")
     pdf.set_auto_page_break(auto=True, margin=14)
@@ -632,21 +947,35 @@ def generate_executive_report_pdf(
                 fsize = 10.5
                 pdf.set_font("Helvetica", "B", fsize)
                 while fsize > 6.5 and pdf.get_string_width(_pdf_safe_text(k_val)) > card_w - 6:
-                    fsize -= 0.5  # encolhe a fonte em vez de cortar o texto
+                    fsize -= 0.5
                     pdf.set_font("Helvetica", "B", fsize)
                 pdf.cell(card_w - 6, 6, _pdf_safe_text(k_val), ln=True)
             pdf.set_y(start_y + 19)
 
-    # Síntese Executiva (máximo 3 bullets curtos)
+    # Bloco Único no Topo da Página 1 (antes dos gráficos)
+    items = audited.descobertas_renderizadas or [
+        {"titulo": d.titulo, "texto": d.texto_template} for d in c.descobertas
+    ]
     pdf.set_font("Helvetica", "B", 10.5)
     pdf.set_text_color(30, 58, 138)
-    pdf.cell(0, 6, "Sintese Executiva", ln=True)
-    pdf.set_font("Helvetica", "", 9)
-    pdf.set_text_color(30, 41, 59)
-    for bullet in c.sintese_bullets[:3]:
-        pdf.set_x(16)
-        pdf.multi_cell(178, 4.8, _pdf_safe_text(f"- {bullet}"))
-    pdf.ln(2)
+    pdf.cell(0, 6, "Sintese Executiva & Principais Descobertas", ln=True)
+    pdf.ln(0.5)
+
+    for item in items[:6]:
+        title_txt = _pdf_safe_text(item["titulo"])
+        body_txt = _pdf_safe_text(item["texto"])
+        row_y = pdf.get_y()
+        pdf.set_fill_color(29, 78, 216)
+        pdf.rect(14.5, row_y + 1.0, 1.2, 3.4, style="F")
+        pdf.set_x(18)
+        pdf.set_font("Helvetica", "B", 9)
+        pdf.set_text_color(15, 23, 42)
+        pdf.cell(0, 4.4, title_txt, ln=True)
+        pdf.set_x(18)
+        pdf.set_font("Helvetica", "", 8.8)
+        pdf.set_text_color(51, 65, 85)
+        pdf.multi_cell(176, 4.3, body_txt)
+        pdf.ln(1.4)
 
     notes: list[str] = []
     if report is not None:
@@ -663,7 +992,9 @@ def generate_executive_report_pdf(
         pdf.set_text_color(30, 41, 59)
         pdf.ln(1)
 
-    # 3 Gráficos Compostos
+    pdf.ln(1.5)
+
+    # Gráficos Compostos (logo abaixo do texto unificado, endossando as descobertas)
     if report is not None:
         charts = build_report_charts(report)
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -677,25 +1008,6 @@ def generate_executive_report_pdf(
                 pdf.cell(0, 5.5, _pdf_safe_text(chart_title), ln=True)
                 pdf.image(str(img_path), x=14, w=182)
                 pdf.ln(2.5)
-
-    # Principais Inferências dos Dados (3 a 5 bullets curtos)
-    if pdf.get_y() > 235:
-        pdf.add_page()
-    pdf.set_font("Helvetica", "B", 10.5)
-    pdf.set_text_color(30, 58, 138)
-    pdf.cell(0, 6, "Principais Inferencias dos Dados", ln=True)
-
-    for item in c.inferencias[:5]:
-        if pdf.get_y() > 268:
-            pdf.add_page()
-        pdf.set_x(16)
-        pdf.set_font("Helvetica", "B", 9)
-        pdf.set_text_color(15, 23, 42)
-        pdf.write(4.8, _pdf_safe_text(f"- {item.titulo}: "))
-        pdf.set_font("Helvetica", "", 9)
-        pdf.set_text_color(51, 65, 85)
-        pdf.write(4.8, _pdf_safe_text(item.inferencia))
-        pdf.ln(5.8)
 
     output = pdf.output()
     return bytes(output) if isinstance(output, (bytes, bytearray)) else output.encode("latin-1")

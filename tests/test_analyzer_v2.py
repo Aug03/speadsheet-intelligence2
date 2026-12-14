@@ -5,8 +5,11 @@ from analyzer import analyze_dataframe
 from data_processor import DataFileError
 from executive_report import (
     AuditedExecutiveReport,
-    DataInsightItem,
+    ExecutiveFindingItem,
     ExecutiveReportContent,
+    MetricReference,
+    _resolve_and_audit_findings,
+    format_pt_br_value,
     generate_executive_report_pdf,
 )
 from schema_inference import ColumnSchema, PeriodOrderItem, SheetSchema
@@ -143,15 +146,32 @@ def test_categorical_period_excludes_aggregates_and_preserves_gaps_as_none():
     audited = AuditedExecutiveReport(
         conteudo=ExecutiveReportContent(
             titulo_relatorio="Analise Comercial",
-            sintese_bullets=["Receita avancou 50% entre marco e abril."],
-            inferencias=[
-                DataInsightItem(
+            descobertas=[
+                ExecutiveFindingItem(
                     titulo="Crescimento no segundo mes",
-                    inferencia="A receita subiu de 100 para 150 em abril (+50%).",
-                    valores_citados=[100.0, 150.0, 50.0],
+                    texto_template="A receita subiu para {v1} em 25/26-02-ABR ({v2}).",
+                    referencias=[
+                        MetricReference(
+                            id="v1",
+                            caminho_json="indicadores.serie_temporal.periodos[1].valor",
+                            entidade="25/26-02-ABR",
+                            formato="quantidade",
+                        ),
+                        MetricReference(
+                            id="v2",
+                            caminho_json="indicadores.serie_temporal.variacao_ultimo_periodo_percentual",
+                            formato="percentual",
+                        ),
+                    ],
                 )
             ],
         ),
+        descobertas_renderizadas=[
+            {
+                "titulo": "Crescimento no segundo mes",
+                "texto": "A receita subiu para 150 em 25/26-02-ABR (50,0%).",
+            }
+        ],
         auditoria_aprovada=True,
         numeros_nao_encontrados=[],
     )
@@ -236,23 +256,101 @@ def test_non_computational_columns_never_block_gatekeeper():
     assert report.indicadores["metricas"][0]["total"] == 1200
 
 
-def test_audit_report_numbers_catches_hallucinated_figures():
-    from executive_report import _audit_report_numbers
+def test_resolve_and_audit_interpolates_pt_br_and_enforces_entity_binding():
+    payload = {
+        "resumo": {"registros": 450},
+        "indicadores": {
+            "metricas": [{"coluna": "Volume", "total": 1774700000}],
+            "por_categoria": [
+                {
+                    "coluna": "Segmento",
+                    "principais": [
+                        {"categoria": "Posto Revendedor", "valor": 1394914200, "participacao_percentual": 78.6},
+                        {"categoria": "Consumidor Final", "valor": 379785800, "participacao_percentual": 21.4},
+                    ],
+                }
+            ],
+            "serie_temporal": {"variacao_ultimo_periodo_percentual": -14.9},
+        },
+    }
 
-    content = ExecutiveReportContent(
-        titulo_relatorio="Teste Auditoria",
-        sintese_bullets=["Resumo."],
-        inferencias=[
-            DataInsightItem(
-                titulo="Numero inventado",
-                inferencia="O faturamento atingiu 999999 reais.",
-                valores_citados=[999999.0],
+    valid_content = ExecutiveReportContent(
+        titulo_relatorio="Analise de Volume",
+        descobertas=[
+            ExecutiveFindingItem(
+                titulo="Desempenho e Concentracao",
+                texto_template=(
+                    "Volume total de {v1} em {v2} registros, com alta concentracao em "
+                    "Posto Revendedor ({v3}) e retracao recente de {v4}."
+                ),
+                referencias=[
+                    MetricReference(
+                        id="v1",
+                        caminho_json="indicadores.metricas[0].total",
+                        entidade="Volume",
+                        formato="quantidade",
+                    ),
+                    MetricReference(id="v2", caminho_json="resumo.registros", formato="inteiro"),
+                    MetricReference(
+                        id="v3",
+                        caminho_json="indicadores.por_categoria[0].principais[0].participacao_percentual",
+                        entidade="Posto Revendedor",
+                        formato="percentual",
+                    ),
+                    MetricReference(
+                        id="v4",
+                        caminho_json="indicadores.serie_temporal.variacao_ultimo_periodo_percentual",
+                        formato="percentual",
+                    ),
+                ],
             )
         ],
     )
-    ok, missing = _audit_report_numbers(content, {"resumo": {"registros": 10}})
-    assert ok is False
-    assert missing == [999999.0]
+    rendered, ok, missing, probs = _resolve_and_audit_findings(valid_content, payload)
+    assert ok is True, probs
+    assert not missing and not probs
+    assert rendered[0]["texto"] == (
+        "Volume total de 1,77 bilhão em 450 registros, com alta concentracao em "
+        "Posto Revendedor (78,6%) e retracao recente de -14,9%."
+    )
+    assert format_pt_br_value(1_774_700, "quantidade") == "1,77M"
+
+    # Bloqueia número pertencente a 'Consumidor Final' quando atribuído a 'Posto Revendedor'
+    wrong_entity = ExecutiveReportContent(
+        titulo_relatorio="Teste Entidade Trocada",
+        descobertas=[
+            ExecutiveFindingItem(
+                titulo="Atribuicao errada",
+                texto_template="Posto Revendedor responde por {v1} do total.",
+                referencias=[
+                    MetricReference(
+                        id="v1",
+                        caminho_json="indicadores.por_categoria[0].principais[1].participacao_percentual",
+                        entidade="Posto Revendedor",
+                        formato="percentual",
+                    )
+                ],
+            )
+        ],
+    )
+    _, ok2, _, probs2 = _resolve_and_audit_findings(wrong_entity, payload)
+    assert ok2 is False
+    assert any("Consumidor Final" in p for p in probs2)
+
+    # Bloqueia número literal solto no texto sem referência ao JSON
+    stray_num = ExecutiveReportContent(
+        titulo_relatorio="Teste Chute",
+        descobertas=[
+            ExecutiveFindingItem(
+                titulo="Numero solto",
+                texto_template="O faturamento atingiu 999999 no periodo.",
+                referencias=[],
+            )
+        ],
+    )
+    _, ok3, missing3, _ = _resolve_and_audit_findings(stray_num, payload)
+    assert ok3 is False
+    assert missing3 == [999999.0]
 
 
 # ---------------------------------------------------------------------------

@@ -759,19 +759,19 @@ with tab_data:
         st.json(report.to_report_dict(), expanded=False)
 
 # ---------------------------------------------------------------------------
-# Etapa 5 — Relatório Executivo Visual (3 Gráficos + Bullets Auditados)
+# Etapa 5 — Relatório Executivo Visual (Descobertas Unificadas + Gráficos)
 # ---------------------------------------------------------------------------
 st.divider()
 st.header("5. Relatório Executivo Visual (PDF)")
 st.caption(
-    "Gera um relatório enxuto focado nos 3 gráficos principais e nas inferências "
-    "diretas dos dados (sem dicas estruturais de planilha e sem texto corrido extenso)."
+    "Gera um relatório executivo unificado com as principais descobertas no topo "
+    "(valores interpolados diretamente do JSON e validados por entidade) seguidas pelos gráficos."
 )
 
 exec_cache_key = f"v2_exec:{triage_sig}:{hash(report.to_report_json(indent=None))}"
 
 if st.button("Gerar Relatório Executivo", type="primary", disabled=not bool(api_key_input)):
-    with st.spinner("Gerando conclusões e auditando números..."):
+    with st.spinner("Gerando descobertas, interpolando métricas e auditando entidades..."):
         try:
             audited = generate_executive_report(
                 report, model=model_input, api_key=api_key_input
@@ -783,12 +783,14 @@ if st.button("Gerar Relatório Executivo", type="primary", disabled=not bool(api
 if exec_cache_key in st.session_state:
     audited = st.session_state[exec_cache_key]
     if audited.auditoria_aprovada:
-        st.success("Auditoria numérica aprovada: 100% dos valores citados conferem com os cálculos.")
-    else:
-        st.warning(
-            "Auditoria numérica: valores não encontrados literalmente no JSON: "
-            + ", ".join(str(n) for n in audited.numeros_nao_encontrados)
+        st.success(
+            "Auditoria aprovada: 100% dos valores foram extraídos do JSON e conferem com as entidades citadas."
         )
+    else:
+        details = audited.problemas_auditoria or [
+            f"valores não encontrados: {', '.join(str(n) for n in audited.numeros_nao_encontrados)}"
+        ]
+        st.warning("Auditoria numérica/entidade reprovada: " + " | ".join(details))
 
     md_text = format_executive_report_markdown(audited)
     st.markdown(md_text)

@@ -417,7 +417,7 @@ def _truncate_label(text: Any, max_len: int = 20) -> str:
     return s if len(s) <= max_len else s[: max_len - 1] + "…"
 
 
-def build_report_charts(report: AnalysisReport, max_charts: int = 3) -> list[tuple[str, bytes]]:
+def build_report_charts(report: AnalysisReport, max_charts: int = 4) -> list[tuple[str, bytes]]:
     """Seleciona e renderiza gráficos do catálogo conforme o perfil dos dados (0 tokens)."""
     from charts_catalog import select_and_render  # import tardio: evita ciclo
 

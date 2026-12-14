@@ -360,14 +360,18 @@ def select_and_render(report: AnalysisReport, max_charts: int = 4) -> list[tuple
     # Vaga 1: tempo | Vaga 2: estrutura
     take("timeseries") or take("composition")
     take("ranking") or take("pareto")
-    # Demais vagas: maior pontuação restante (Pareto perde peso se já há ranking)
+    # Vaga 3: explicação preferencial (contribuição > attainment > scatter > cross)
+    for cid in ("contribution", "attainment", "scatter", "cross", "distribution"):
+        if take(cid):
+            break
+    # Vaga 4: próxima explicação disponível na mesma ordem
+    for cid in ("cross", "scatter", "attainment", "contribution", "distribution"):
+        if take(cid):
+            break
+    # Se ainda faltar vaga (max_charts > 4 ou algum preferencial falhou), completa por score
     while len(chosen) < max_charts:
         taken = {c for c, _ in chosen}
-        pool = {
-            c: s * (0.5 if c == "pareto" and "ranking" in taken else 1.0)
-            for c, (s, _) in scores.items()
-            if c not in taken
-        }
+        pool = {c: s for c, (s, _) in scores.items() if c not in taken}
         if not pool:
             break
         for cid in sorted(pool, key=pool.get, reverse=True):

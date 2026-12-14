@@ -423,6 +423,10 @@ def prepare_analysis_frame(
         series, kind, role, notes = _apply_column_schema(
             name, source.iloc[:, position], col_schema
         )
+        if kind == "numerico" and getattr(col_schema, "zero_e_ausente", False):
+            n_zero = int((series == 0).sum())
+            series = series.where(series != 0)  # zero = "não lançado" (decisão confirmada pelo usuário)
+            notes = [*notes, _note(name, "zeros_como_ausentes", quantidade=n_zero)]
         conversions.extend(notes)
         cleaned[name] = series
         filled = int(series.notna().sum())
@@ -667,6 +671,22 @@ def _cross_tabulation(
     }
 
 
+def _internal_gaps(values: list[float | None]) -> int:
+    """Lacunas (None) ENTRE o primeiro e o último ponto com dado."""
+    idx = [i for i, v in enumerate(values) if v is not None]
+    return 0 if len(idx) < 2 else sum(1 for v in values[idx[0] : idx[-1] + 1] if v is None)
+
+
+def _ratio_to_comparative(period_items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Razão valor/comparativo (%) nos períodos em que AMBOS existem e o comparativo != 0."""
+    out = []
+    for p in period_items:
+        v, c = p.get("valor"), p.get("valor_comparativo")
+        if v is not None and c not in (None, 0):
+            out.append({"periodo": p["periodo"], "razao_percentual": v / c * 100})
+    return out
+
+
 def _time_series(
     df: pd.DataFrame,
     profiles: list[ColumnProfile],
@@ -747,6 +767,9 @@ def _time_series(
             "metrica_comparativa": comparative.coluna if comparative else None,
             "operacao": op_label,
             "granularidade": "mensal",
+            "ultimo_periodo_com_dado": valid_pairs[-1][0] if valid_pairs else None,
+            "periodo_anterior_com_dado": valid_pairs[-2][0] if len(valid_pairs) >= 2 else None,
+            "razao_valor_comparativo": _ratio_to_comparative(period_items),
             "inicio": dates[valid].min(),
             "fim": last_date,
             "registros_sem_data": int((~valid).sum()),
@@ -824,12 +847,26 @@ def _time_series(
     best_p = max(valid_pairs, key=lambda x: x[1])[0] if valid_pairs else None
     worst_p = min(valid_pairs, key=lambda x: x[1])[0] if valid_pairs else None
 
+    # Diagnóstico de ordem (neutro): outra ordenação candidata deixaria menos buracos no meio?
+    by_label = {p["periodo"]: p["valor"] for p in period_items}
+    chosen_labels = [p["periodo"] for p in period_items]
+    gaps_chosen = _internal_gaps([by_label[l] for l in chosen_labels])
+    alt_orders = [sorted(chosen_labels, key=_natural_sort_key)] + [
+        [l for l in labels_present if l in by_label]
+    ]
+    gaps_alt = min(_internal_gaps([by_label[l] for l in o]) for o in alt_orders)
+
     return {
         "coluna_data": chosen.coluna,
         "metrica": primary.coluna if primary else "registros",
         "metrica_comparativa": comparative.coluna if comparative else None,
         "operacao": op_label,
         "granularidade": "categorica_ordenada",
+        "ultimo_periodo_com_dado": valid_pairs[-1][0] if valid_pairs else None,
+        "periodo_anterior_com_dado": valid_pairs[-2][0] if len(valid_pairs) >= 2 else None,
+        "lacunas_internas": gaps_chosen,
+        "ordem_suspeita": bool(gaps_chosen > 0 and gaps_alt < gaps_chosen),
+        "razao_valor_comparativo": _ratio_to_comparative(period_items),
         "inicio": ordered_active_labels[0] if ordered_active_labels else None,
         "fim": ordered_active_labels[-1] if ordered_active_labels else None,
         "registros_sem_data": int((~valid_mask).sum()),

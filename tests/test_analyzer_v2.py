@@ -253,3 +253,70 @@ def test_audit_report_numbers_catches_hallucinated_figures():
     ok, missing = _audit_report_numbers(content, {"resumo": {"registros": 10}})
     assert ok is False
     assert missing == [999999.0]
+
+
+# ---------------------------------------------------------------------------
+# Regressões genéricas (sem nomes/rótulos de domínio nas regras; só estrutura dos dados)
+# ---------------------------------------------------------------------------
+def _two_cycle_df():
+    keys = []
+    for cyc in ("C1", "C2"):
+        keys += [f"{cyc}-11-x", f"{cyc}-12-y", f"{cyc}-01-z", f"{cyc}-02-w"]
+    real = {k: float(10 + n) for n, k in enumerate(keys)}
+    real["C2-11-x"] = real["C2-12-y"] = None  # ainda sem realizado no começo do ciclo 2
+    return pd.DataFrame(
+        {"P": keys, "Real": [real[k] for k in keys], "Ref": [0.0 if k.startswith("C1") else 70.0 for k in keys]}
+    )
+
+
+def _two_cycle_schema(order, zero_flag=False):
+    return SheetSchema(
+        metrica_principal="Real",
+        coluna_data_principal="P",
+        colunas=[
+            ColumnSchema(coluna="P", tipo="categorico", papel="periodo", confianca="alta", justificativa="p",
+                         ordem_periodos=[PeriodOrderItem(rotulo=l, ordem=i + 1) for i, l in enumerate(order)]),
+            ColumnSchema(coluna="Real", tipo="numerico", papel="quantidade", confianca="alta", justificativa="v"),
+            ColumnSchema(coluna="Ref", tipo="numerico", papel="quantidade", confianca="alta",
+                         justificativa="v", zero_e_ausente=zero_flag),
+        ],
+    )
+
+
+def test_validation_exposes_order_candidates_but_never_replaces_ai_order():
+    from schema_inference import validate_schema_against_data
+
+    df = _two_cycle_df()
+    ai_order = list(dict.fromkeys(df["P"]))
+    res = validate_schema_against_data(df, _two_cycle_schema(ai_order))
+    kept = [o.rotulo for o in sorted(res.schema_validado.colunas[0].ordem_periodos, key=lambda o: o.ordem)]
+    assert kept == ai_order                       # nada é sobrescrito em silêncio
+    cand = res.ordens_candidatas["P"]
+    assert cand["buracos"]["ia"] > cand["buracos"]["alfanumerica"] == 0
+    assert cand["melhor"] == "alfanumerica"
+    assert "P" in res.colunas_incertas            # exige decisão humana
+    assert any("zeros exatos" in a for a in res.alertas_validacao)  # alerta de zeros em bloco
+
+
+def test_zero_is_missing_only_when_confirmed_and_analyzer_flags_bad_order():
+    df = _two_cycle_df()
+    order = sorted(df["P"])
+    off = analyze_dataframe(df, _two_cycle_schema(order, zero_flag=False)).indicadores["serie_temporal"]
+    assert off["periodos"][0]["valor_comparativo"] == 0.0     # sem decisão do usuário, zero é zero
+    rep = analyze_dataframe(df, _two_cycle_schema(order, zero_flag=True))
+    on = rep.indicadores["serie_temporal"]
+    assert on["periodos"][0]["valor_comparativo"] is None and on["periodos"][-1]["valor_comparativo"] == 70.0
+    assert any(c.get("conversao") == "zeros_como_ausentes" for c in rep.conversoes)
+    assert on["ordem_suspeita"] is False and on["lacunas_internas"] == 0
+    bad = analyze_dataframe(df, _two_cycle_schema(list(dict.fromkeys(df["P"])))).indicadores["serie_temporal"]
+    assert bad["ordem_suspeita"] is True and bad["lacunas_internas"] > 0
+
+
+def test_chart_catalog_returns_distinct_charts_without_crashing():
+    from executive_report import build_report_charts
+
+    df = _two_cycle_df()
+    rep = analyze_dataframe(df, _two_cycle_schema(sorted(df["P"]), zero_flag=True))
+    charts = build_report_charts(rep)
+    assert 1 <= len(charts) <= 3 and len({t for t, _ in charts}) == len(charts)
+    assert all(png[:4] == b"\x89PNG" for _, png in charts)

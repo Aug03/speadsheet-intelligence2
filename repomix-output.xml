@@ -48,7 +48,9 @@ tests/
 .gitignore
 analyzer.py
 app.py
+charts_catalog.py
 check_api.py
+correcoes_genericas.patch
 data_processor.py
 executive_report.py
 README.md
@@ -58,6 +60,1423 @@ schema_inference.py
 
 <files>
 This section contains the contents of the repository's files.
+
+<file path="charts_catalog.py">
+"""Catálogo de gráficos com seleção determinística pelo PERFIL dos dados (0 tokens).
+
+Princípios:
+- Nenhuma regra depende de nome de coluna, idioma, domínio ou rótulo. O seletor olha só para a
+  FORMA dos dados: tipos/papéis do esquema confirmado, cardinalidades, nº de períodos válidos,
+  sobreposição entre métrica e comparativa, correlação numérica.
+- Cada entrada do catálogo é (id, família, pontuação, render). Para adicionar um gráfico novo,
+  basta registrar uma entrada em `_entries()`.
+- Limiares ficam em `CONFIG` (um único lugar), não espalhados pelo código.
+- A seleção ocupa "vagas" por família: 1) tempo, 2) estrutura/concentração, 3+) explicação.
+"""
+from __future__ import annotations
+
+import io
+import re
+from dataclasses import dataclass, field
+from typing import Any, Callable
+
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+
+from analyzer import AnalysisReport
+from executive_report import _SHORT_FMT, _build_legacy_charts, _fmt_short, _truncate_label
+
+CONFIG = {
+    "PARETO_MIN_CATEGORIES": 8,    # só faz sentido Pareto com muitas categorias
+    "PARETO_TOP": 15,
+    "COMPOSITION_TOP": 5,
+    "COMPOSITION_MAX_CATEGORIES": 30,
+    "MIN_PERIODS_COMPOSITION": 3,
+    "MAX_PERIODS_COMPOSITION": 24,
+    "MIN_PAIRS_SCATTER": 30,
+    "CORR_MIN": 0.30,
+    "SCATTER_MAX_POINTS": 3000,
+    "NEGATIVE_SHARE_TOLERANCE": 0.05,
+    "CONTRIBUTION_EACH_SIDE": 4,
+}
+
+_BLUE, _TEAL, _AMBER, _GREEN, _RED = "#1D4ED8", "#0F766E", "#D97706", "#16A34A", "#DC2626"
+_PALETTE = ["#1D4ED8", "#0F766E", "#D97706", "#7C3AED", "#DB2777", "#64748B"]
+
+
+@dataclass
+class Ctx:
+    report: AnalysisReport
+    df: pd.DataFrame
+    ts: dict[str, Any] | None
+    primary: str | None
+    additive: bool
+    agg: str
+    cat_dims: list[str]
+    period_of_row: pd.Series | None
+    cache: dict[str, Any] = field(default_factory=dict)
+
+
+def _png(fig) -> bytes:
+    fig.tight_layout()
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", bbox_inches="tight")
+    plt.close(fig)
+    return buf.getvalue()
+
+
+def _style(ax) -> None:
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+
+
+def _build_ctx(report: AnalysisReport) -> Ctx:
+    df = report.dataframe
+    ts = report.indicadores.get("serie_temporal")
+    primary = report.resumo.get("metrica_principal")
+    additive = report.resumo.get("operacao_metrica_principal") == "soma"
+
+    period_of_row = None
+    if ts and ts.get("coluna_data") in df.columns:
+        col = df[ts["coluna_data"]]
+        if ts.get("granularidade") == "mensal":
+            period_of_row = col.dt.to_period("M").astype(str).where(col.notna())
+        else:
+            period_of_row = col.astype(str).str.strip().where(col.notna())
+
+    ranked = [r["coluna"] for r in report.indicadores.get("por_categoria", []) if r.get("coluna") in df.columns]
+    period_col = ts.get("coluna_data") if ts else None
+    others = [
+        p.coluna
+        for p in report.colunas
+        if p.tipo == "categorico" and p.papel != "periodo" and p.coluna not in ranked and 2 <= p.distintos
+    ]
+    cat_dims = [c for c in [*ranked, *others] if c != period_col]
+    return Ctx(report, df, ts, primary, additive, "sum" if additive else "mean", cat_dims, period_of_row)
+
+
+def _distinct(ctx: Ctx, dim: str) -> int:
+    return int(ctx.df[dim].nunique(dropna=True))
+
+
+def _first_dim(ctx: Ctx, lo: int, hi: int | None = None) -> str | None:
+    for d in ctx.cat_dims:
+        n = _distinct(ctx, d)
+        if n >= lo and (hi is None or n <= hi):
+            return d
+    return None
+
+
+def _valid_period_labels(ctx: Ctx) -> list[str]:
+    if not ctx.ts:
+        return []
+    return [p["periodo"] for p in ctx.ts["periodos"] if p.get("valor") is not None]
+
+
+# ---------------------------------------------------------------------------
+# Gráficos novos
+# ---------------------------------------------------------------------------
+def _score_attainment(ctx: Ctx) -> float:
+    rows = (ctx.ts or {}).get("razao_valor_comparativo") or []
+    return 0.95 if len(rows) >= 2 else 0.0
+
+
+def _render_attainment(ctx: Ctx):
+    ts = ctx.ts
+    rows = ts["razao_valor_comparativo"]
+    labels = [_truncate_label(r["periodo"], 26) for r in rows]
+    vals = [r["razao_percentual"] for r in rows]
+    fig, ax = plt.subplots(figsize=(8.4, 2.9), dpi=180)
+    ax.bar(labels, vals, color=[_GREEN if v >= 100 else _RED for v in vals], alpha=0.85, width=0.55)
+    ax.axhline(100, color="#64748B", linewidth=0.9, linestyle="--")
+    for i, v in enumerate(vals):
+        ax.annotate(f"{v:.1f}%".replace(".", ","), (i, v), textcoords="offset points", xytext=(0, 4), ha="center", fontsize=7.5)
+    ax.set_title(
+        f"{ts['metrica']} ÷ {ts['metrica_comparativa']} (%) nos períodos com ambos", loc="left", color="#0F172A"
+    )
+    ax.margins(y=0.18)
+    plt.setp(ax.get_xticklabels(), rotation=25 if len(vals) > 6 else 0, ha="right" if len(vals) > 6 else "center")
+    _style(ax)
+    return "Realizado vs Comparativo", _png(fig)
+
+
+def _score_contribution(ctx: Ctx) -> float:
+    ts = ctx.ts or {}
+    if not (ts.get("ultimo_periodo_com_dado") and ts.get("periodo_anterior_com_dado")):
+        return 0.0
+    if ctx.period_of_row is None or not ctx.primary:
+        return 0.0
+    return 0.9 if _first_dim(ctx, 3) else 0.0
+
+
+def _render_contribution(ctx: Ctx):
+    last, prev = ctx.ts["ultimo_periodo_com_dado"], ctx.ts["periodo_anterior_com_dado"]
+    dim = _first_dim(ctx, 3)
+    sub = ctx.df.assign(_p=ctx.period_of_row)
+    sub = sub[sub["_p"].isin([last, prev])]
+    piv = sub.groupby([dim, "_p"])[ctx.primary].agg(ctx.agg).unstack("_p").reindex(columns=[prev, last]).fillna(0.0)
+    delta = (piv[last] - piv[prev]).sort_values()
+    k = CONFIG["CONTRIBUTION_EACH_SIDE"]
+    pick = pd.concat([delta.head(k), delta.tail(k)])
+    pick = pick[~pick.index.duplicated()]
+    pick = pick[pick != 0]
+    if len(pick) < 2:
+        return None
+    fig, ax = plt.subplots(figsize=(8.4, max(2.4, 0.38 * len(pick) + 1.0)), dpi=180)
+    names = [_truncate_label(i, 28) for i in pick.index]
+    ax.barh(names, pick.values, color=[_GREEN if v >= 0 else _RED for v in pick.values], alpha=0.85, height=0.62)
+    span = float(np.abs(pick.values).max()) or 1.0
+    for i, v in enumerate(pick.values):
+        ax.text(v + (span * 0.02 if v >= 0 else -span * 0.02), i, _fmt_short(v), va="center", ha="left" if v >= 0 else "right", fontsize=7.2)
+    ax.axvline(0, color="#64748B", linewidth=0.8)
+    ax.set_xlim(min(0, pick.min()) - span * 0.18, max(0, pick.max()) + span * 0.18)
+    ax.xaxis.set_major_formatter(_SHORT_FMT)
+    total = float(delta.sum())
+    ax.set_title(
+        f"O que explica a variação {_truncate_label(prev, 18)} → {_truncate_label(last, 18)} "
+        f"por {dim} (total {_fmt_short(total)})",
+        loc="left", color="#0F172A",
+    )
+    ax.grid(axis="x", linestyle=":", alpha=0.5)
+    _style(ax)
+    return "Contribuição para a Variação", _png(fig)
+
+
+def _score_pareto(ctx: Ctx) -> float:
+    if not (ctx.additive and ctx.primary):
+        return 0.0
+    return 0.65 if _first_dim(ctx, CONFIG["PARETO_MIN_CATEGORIES"]) else 0.0
+
+
+def _render_pareto(ctx: Ctx):
+    dim = _first_dim(ctx, CONFIG["PARETO_MIN_CATEGORIES"])
+    g = ctx.df.groupby(dim)[ctx.primary].sum().sort_values(ascending=False)
+    total = float(g.sum())
+    if total <= 0 or abs(float(g[g < 0].sum())) > CONFIG["NEGATIVE_SHARE_TOLERANCE"] * total:
+        return None
+    top = g.head(CONFIG["PARETO_TOP"])
+    cum = top.cumsum() / total * 100
+    fig, ax = plt.subplots(figsize=(8.4, 3.1), dpi=180)
+    ax.bar([_truncate_label(i, 14) for i in top.index], top.values, color=_BLUE, alpha=0.88, width=0.65)
+    ax.yaxis.set_major_formatter(_SHORT_FMT)
+    ax2 = ax.twinx()
+    ax2.plot(range(len(top)), cum.values, color=_AMBER, marker="o", markersize=3.5, linewidth=1.6)
+    ax2.axhline(80, color="#64748B", linewidth=0.8, linestyle=":")
+    ax2.set_ylim(0, 105)
+    ax2.set_ylabel("% acumulado", fontsize=7.5)
+    n80 = int((cum < 80).sum()) + 1
+    ax.set_title(f"Pareto de {dim}: {n80} de {len(g)} categorias somam 80% ({ctx.primary})", loc="left", color="#0F172A")
+    plt.setp(ax.get_xticklabels(), rotation=35, ha="right")
+    ax.grid(axis="y", linestyle=":", alpha=0.5)
+    _style(ax)
+    ax2.spines["top"].set_visible(False)
+    return "Concentração Acumulada (Pareto)", _png(fig)
+
+
+def _score_composition(ctx: Ctx) -> float:
+    if not (ctx.additive and ctx.primary) or ctx.period_of_row is None:
+        return 0.0
+    if len(_valid_period_labels(ctx)) < CONFIG["MIN_PERIODS_COMPOSITION"]:
+        return 0.0
+    return 0.7 if _first_dim(ctx, 2, CONFIG["COMPOSITION_MAX_CATEGORIES"]) else 0.0
+
+
+def _render_composition(ctx: Ctx):
+    dim = _first_dim(ctx, 2, CONFIG["COMPOSITION_MAX_CATEGORIES"])
+    labels = _valid_period_labels(ctx)[-CONFIG["MAX_PERIODS_COMPOSITION"]:]
+    sub = ctx.df.assign(_p=ctx.period_of_row)
+    sub = sub[sub["_p"].isin(labels)]
+    piv = sub.groupby(["_p", dim])[ctx.primary].sum().unstack(dim).reindex(labels).fillna(0.0)
+    total = float(piv.values.sum())
+    if total <= 0 or abs(float(piv.values[piv.values < 0].sum())) > CONFIG["NEGATIVE_SHARE_TOLERANCE"] * total:
+        return None
+    keep = piv.sum().sort_values(ascending=False).head(CONFIG["COMPOSITION_TOP"]).index
+    out = piv[keep].copy()
+    rest = piv.drop(columns=keep).sum(axis=1)
+    if float(rest.sum()) > 0:
+        out["Outros"] = rest
+    share = out.div(out.sum(axis=1).replace(0, np.nan), axis=0).fillna(0) * 100
+    fig, ax = plt.subplots(figsize=(8.4, 3.2), dpi=180)
+    bottom = np.zeros(len(share))
+    for i, col in enumerate(share.columns):
+        ax.bar(range(len(share)), share[col].values, bottom=bottom, color=_PALETTE[i % len(_PALETTE)], width=0.8, label=_truncate_label(col, 18))
+        bottom += share[col].values
+    step = max(1, -(-len(share) // 12))
+    ax.set_xticks(range(0, len(share), step))
+    ax.set_xticklabels([_truncate_label(l, 26) for l in share.index[::step]], rotation=35, ha="right")
+    ax.set_ylim(0, 100)
+    ax.set_ylabel("% do total", fontsize=7.5)
+    ax.set_title(f"Composição por {dim} ao longo do tempo (% de {ctx.primary})", loc="left", color="#0F172A")
+    ax.legend(frameon=False, fontsize=7.5, loc="center left", bbox_to_anchor=(1.01, 0.5))
+    _style(ax)
+    return "Composição ao Longo do Tempo", _png(fig)
+
+
+def _best_scatter(ctx: Ctx) -> tuple[str, float, int] | None:
+    if "scatter" in ctx.cache:
+        return ctx.cache["scatter"]
+    best = None
+    if ctx.primary:
+        for p in ctx.report.colunas:
+            if p.tipo != "numerico" or p.coluna == ctx.primary or p.coluna not in ctx.df.columns:
+                continue
+            pair = ctx.df[[ctx.primary, p.coluna]].dropna()
+            if len(pair) < CONFIG["MIN_PAIRS_SCATTER"] or pair.iloc[:, 0].std() == 0 or pair.iloc[:, 1].std() == 0:
+                continue
+            r = float(pair.iloc[:, 0].corr(pair.iloc[:, 1]))
+            if not np.isnan(r) and (best is None or abs(r) > abs(best[1])):
+                best = (p.coluna, r, len(pair))
+    ctx.cache["scatter"] = best
+    return best
+
+
+def _score_scatter(ctx: Ctx) -> float:
+    b = _best_scatter(ctx)
+    return 0.3 + 0.6 * abs(b[1]) if b and abs(b[1]) >= CONFIG["CORR_MIN"] else 0.0
+
+
+def _render_scatter(ctx: Ctx):
+    other, r, n = _best_scatter(ctx)
+    pair = ctx.df[[other, ctx.primary]].dropna()
+    if len(pair) > CONFIG["SCATTER_MAX_POINTS"]:
+        pair = pair.sample(CONFIG["SCATTER_MAX_POINTS"], random_state=0)
+    fig, ax = plt.subplots(figsize=(8.4, 3.1), dpi=180)
+    ax.scatter(pair[other], pair[ctx.primary], s=9, alpha=0.35, color=_BLUE, edgecolor="none")
+    slope, intercept = np.polyfit(pair[other], pair[ctx.primary], 1)
+    xs = np.array([pair[other].min(), pair[other].max()])
+    ax.plot(xs, slope * xs + intercept, color=_AMBER, linewidth=1.5)
+    ax.set_xlabel(other, fontsize=8)
+    ax.set_ylabel(ctx.primary, fontsize=8)
+    ax.xaxis.set_major_formatter(_SHORT_FMT)
+    ax.yaxis.set_major_formatter(_SHORT_FMT)
+    ax.set_title(f"{ctx.primary} × {other} (correlação r = {r:.2f}, n = {n})".replace(".", ","), loc="left", color="#0F172A")
+    ax.grid(linestyle=":", alpha=0.4)
+    _style(ax)
+    return "Relação entre Métricas", _png(fig)
+
+
+# ---------------------------------------------------------------------------
+# Seleção
+# ---------------------------------------------------------------------------
+_NEW_ENTRIES: list[tuple[str, str, Callable[[Ctx], float], Callable[[Ctx], Any]]] = [
+    ("attainment", "explicacao", _score_attainment, _render_attainment),
+    ("contribution", "explicacao", _score_contribution, _render_contribution),
+    ("pareto", "estrutura", _score_pareto, _render_pareto),
+    ("composition", "tempo", _score_composition, _render_composition),
+    ("scatter", "explicacao", _score_scatter, _render_scatter),
+]
+
+
+def _strip_number(title: str) -> str:
+    return re.sub(r"^\d+\.\s*", "", title)
+
+
+def select_and_render(report: AnalysisReport, max_charts: int = 3) -> list[tuple[str, bytes]]:
+    legacy = _build_legacy_charts(report)
+    plt.rcParams.update({"font.sans-serif": "DejaVu Sans"})
+    ctx = _build_ctx(report)
+
+    ready: dict[str, tuple[str, bytes]] = {}
+    scores: dict[str, tuple[float, str]] = {}
+    for title, png in legacy:
+        t = _strip_number(title)
+        if t.startswith("Evolução Temporal"):
+            ready["timeseries"], scores["timeseries"] = (t, png), (1.0, "tempo")
+        elif t.startswith("Concentração"):
+            ready["ranking"], scores["ranking"] = (t, png), (0.9, "estrutura")
+        elif t.startswith("Composição Cruzada"):
+            ready["cross"], scores["cross"] = (t, png), (0.8, "explicacao")
+        else:  # boxplot por grupo / histograma
+            ready["distribution"], scores["distribution"] = (t, png), (0.45, "explicacao")
+    new_fns: dict[str, Callable[[Ctx], Any]] = {}
+    for cid, family, score_fn, render_fn in _NEW_ENTRIES:
+        sc = score_fn(ctx)
+        if sc > 0:
+            scores[cid], new_fns[cid] = (sc, family), render_fn
+
+    def get(cid: str):
+        if cid in ready:
+            return ready[cid]
+        if cid in new_fns:
+            try:
+                res = new_fns[cid](ctx)
+            except Exception:  # um gráfico opcional nunca derruba o relatório
+                res = None
+            if res:
+                ready[cid] = res
+                return res
+        scores.pop(cid, None)
+        return None
+
+    chosen: list[tuple[str, tuple[str, bytes]]] = []
+
+    def take(cid: str) -> bool:
+        res = get(cid)
+        if res and cid not in {c for c, _ in chosen}:
+            chosen.append((cid, res))
+            return True
+        return False
+
+    # Vaga 1: tempo | Vaga 2: estrutura
+    take("timeseries") or take("composition")
+    take("ranking") or take("pareto")
+    # Demais vagas: maior pontuação restante (Pareto perde peso se já há ranking)
+    while len(chosen) < max_charts:
+        taken = {c for c, _ in chosen}
+        pool = {
+            c: s * (0.5 if c == "pareto" and "ranking" in taken else 1.0)
+            for c, (s, _) in scores.items()
+            if c not in taken
+        }
+        if not pool:
+            break
+        for cid in sorted(pool, key=pool.get, reverse=True):
+            if take(cid):
+                break
+        else:
+            break
+
+    return [(f"{i}. {res[0]}", res[1]) for i, (_, res) in enumerate(chosen[:max_charts], start=1)]
+</file>
+
+<file path="correcoes_genericas.patch">
+--- a/analyzer.py
++++ b/analyzer.py
+@@ -423,6 +423,10 @@
+         series, kind, role, notes = _apply_column_schema(
+             name, source.iloc[:, position], col_schema
+         )
++        if kind == "numerico" and getattr(col_schema, "zero_e_ausente", False):
++            n_zero = int((series == 0).sum())
++            series = series.where(series != 0)  # zero = "não lançado" (decisão confirmada pelo usuário)
++            notes = [*notes, _note(name, "zeros_como_ausentes", quantidade=n_zero)]
+         conversions.extend(notes)
+         cleaned[name] = series
+         filled = int(series.notna().sum())
+@@ -667,6 +671,22 @@
+     }
+ 
+ 
++def _internal_gaps(values: list[float | None]) -> int:
++    """Lacunas (None) ENTRE o primeiro e o último ponto com dado."""
++    idx = [i for i, v in enumerate(values) if v is not None]
++    return 0 if len(idx) < 2 else sum(1 for v in values[idx[0] : idx[-1] + 1] if v is None)
++
++
++def _ratio_to_comparative(period_items: list[dict[str, Any]]) -> list[dict[str, Any]]:
++    """Razão valor/comparativo (%) nos períodos em que AMBOS existem e o comparativo != 0."""
++    out = []
++    for p in period_items:
++        v, c = p.get("valor"), p.get("valor_comparativo")
++        if v is not None and c not in (None, 0):
++            out.append({"periodo": p["periodo"], "razao_percentual": v / c * 100})
++    return out
++
++
+ def _time_series(
+     df: pd.DataFrame,
+     profiles: list[ColumnProfile],
+@@ -747,6 +767,9 @@
+             "metrica_comparativa": comparative.coluna if comparative else None,
+             "operacao": op_label,
+             "granularidade": "mensal",
++            "ultimo_periodo_com_dado": valid_pairs[-1][0] if valid_pairs else None,
++            "periodo_anterior_com_dado": valid_pairs[-2][0] if len(valid_pairs) >= 2 else None,
++            "razao_valor_comparativo": _ratio_to_comparative(period_items),
+             "inicio": dates[valid].min(),
+             "fim": last_date,
+             "registros_sem_data": int((~valid).sum()),
+@@ -824,12 +847,26 @@
+     best_p = max(valid_pairs, key=lambda x: x[1])[0] if valid_pairs else None
+     worst_p = min(valid_pairs, key=lambda x: x[1])[0] if valid_pairs else None
+ 
++    # Diagnóstico de ordem (neutro): outra ordenação candidata deixaria menos buracos no meio?
++    by_label = {p["periodo"]: p["valor"] for p in period_items}
++    chosen_labels = [p["periodo"] for p in period_items]
++    gaps_chosen = _internal_gaps([by_label[l] for l in chosen_labels])
++    alt_orders = [sorted(chosen_labels, key=_natural_sort_key)] + [
++        [l for l in labels_present if l in by_label]
++    ]
++    gaps_alt = min(_internal_gaps([by_label[l] for l in o]) for o in alt_orders)
++
+     return {
+         "coluna_data": chosen.coluna,
+         "metrica": primary.coluna if primary else "registros",
+         "metrica_comparativa": comparative.coluna if comparative else None,
+         "operacao": op_label,
+         "granularidade": "categorica_ordenada",
++        "ultimo_periodo_com_dado": valid_pairs[-1][0] if valid_pairs else None,
++        "periodo_anterior_com_dado": valid_pairs[-2][0] if len(valid_pairs) >= 2 else None,
++        "lacunas_internas": gaps_chosen,
++        "ordem_suspeita": bool(gaps_chosen > 0 and gaps_alt < gaps_chosen),
++        "razao_valor_comparativo": _ratio_to_comparative(period_items),
+         "inicio": ordered_active_labels[0] if ordered_active_labels else None,
+         "fim": ordered_active_labels[-1] if ordered_active_labels else None,
+         "registros_sem_data": int((~valid_mask).sum()),
+--- a/schema_inference.py
++++ b/schema_inference.py
+@@ -124,6 +124,14 @@
+             "Para as demais colunas, retorne lista vazia []."
+         ),
+     )
++    zero_e_ausente: bool = Field(
++        default=False,
++        description=(
++            "Apenas para tipo='numerico': True SOMENTE se a semântica da coluna indicar que o zero "
++            "exato significa 'dado não lançado/não aplicável' (e não um zero real). "
++            "Quantidades, vendas e saldos que podem ser zero de verdade são False. Na dúvida, False."
++        ),
++    )
+     ordenacao_alta_cardinalidade: HighCardinalitySortMode = Field(
+         default="natural",
+         description="Regra de ordenação caso tipo='categorico' + papel='periodo' ultrapasse 60 rótulos.",
+@@ -147,6 +155,7 @@
+     alertas_validacao: list[str]
+     colunas_incertas: list[str]
+     avisos_unidades_mistas: list[str]
++    ordens_candidatas: dict[str, dict[str, Any]] = Field(default_factory=dict)
+ 
+     @property
+     def pronto_para_calculo(self) -> bool:
+@@ -174,6 +183,7 @@
+ 3. Eixo temporal e ordenação semântica:
+    - Datas reais de calendário são `tipo='data'`.
+    - Períodos textuais ou fiscais (ex.: '25/26-01-MARÇO', 'Q1/26', 'Jan/26', '2025') são `tipo='categorico'` com `papel='periodo'`.
++   - A ORDEM DE APARIÇÃO DAS LINHAS NÃO É PROVA CRONOLÓGICA. Se os rótulos trouxerem numeração de sequência explícita (ou a coluna indicar ordenação/sequência), essa numeração prevalece sobre a ordem dos nomes de mês e sobre a ordem de aparição. Se houver dois critérios plausíveis, escolha o apoiado pela numeração e deixe `confianca='media'`.
+    - Para TODA coluna `categorico` + `periodo` que possuir `valores_unicos_ordenacao`, preencha `ordem_periodos` dentro da própria coluna com TODOS os rótulos exatos em ordem cronológica (1..N) e marque `eh_agregado=True` em totalizadores/acumulados ('YTD', 'Ano', 'Total')."""
+ 
+ 
+@@ -689,6 +699,90 @@
+     return None
+ 
+ 
++def _natural_key(text: str) -> list[Any]:
++    """Ordenação alfanumérica neutra (números comparados como números). É só UM candidato."""
++    parts = re.split(r"(\d+)", str(text))
++    return [int(p) if p.isdigit() else p.lower() for p in parts]
++
++
++def _first_numeric_metric(table: pd.DataFrame, schema: SheetSchema, exclude: str) -> pd.Series | None:
++    names = [schema.metrica_principal] if schema.metrica_principal else []
++    names += [c.coluna for c in schema.colunas if c.tipo == "numerico"]
++    for name in names:
++        if name and name != exclude and name in table.columns:
++            nums = pd.to_numeric(table[name], errors="coerce")
++            if nums.notna().any():
++                return nums
++    return None
++
++
++def _gap_count(order: list[str], has_data: dict[str, bool]) -> int:
++    flags = [has_data.get(lbl, False) for lbl in order]
++    idx = [i for i, f in enumerate(flags) if f]
++    return 0 if len(idx) < 2 else sum(1 for f in flags[idx[0] : idx[-1] + 1] if not f)
++
++
++def _period_order_candidates(
++    table: pd.DataFrame, col_schema: ColumnSchema, schema: SheetSchema
++) -> dict[str, Any] | None:
++    """Gera ordens candidatas NEUTRAS (IA, alfanumérica, aparição) e mede quantos buracos cada uma
++    cria na série da métrica. Não decide nada: devolve evidência para o usuário confirmar."""
++    series = table[col_schema.coluna]
++    if isinstance(series, pd.DataFrame):
++        series = series.iloc[:, 0]
++    labels_all = series.astype(str).str.strip()
++    appearance = list(dict.fromkeys(l for l in labels_all if l and l.lower() != "nan"))
++    active_ai = [
++        it.rotulo
++        for it in sorted(col_schema.ordem_periodos, key=lambda i: i.ordem)
++        if not it.eh_agregado and it.rotulo in set(appearance)
++    ]
++    if len(active_ai) < 3:
++        return None
++    nums = _first_numeric_metric(table, schema, col_schema.coluna)
++    if nums is None:
++        return None
++    has_data = {str(k): bool(v) for k, v in (nums.fillna(0) != 0).groupby(labels_all).any().items()}
++    cands = {
++        "ia": active_ai,
++        "alfanumerica": sorted(active_ai, key=_natural_key),
++        "aparicao": [l for l in appearance if l in set(active_ai)],
++    }
++    gaps = {k: _gap_count(v, has_data) for k, v in cands.items()}
++    best = min(gaps, key=lambda k: gaps[k])
++    return {"candidatas": cands, "buracos": gaps, "melhor": best if gaps[best] < gaps["ia"] else "ia"}
++
++
++def _zero_block_alerts(table: pd.DataFrame, schema: SheetSchema) -> list[str]:
++    """Colunas numéricas com períodos INTEIROS de zeros exatos enquanto têm valores em outros
++    períodos: sinal genérico de 'dado não lançado'. Só avisa; quem decide é a IA/usuário."""
++    period_cols = [c.coluna for c in schema.colunas if c.tipo == "categorico" and c.papel == "periodo"]
++    if schema.coluna_data_principal in period_cols:
++        period_cols = [schema.coluna_data_principal]
++    if not period_cols or period_cols[0] not in table.columns:
++        return []
++    labels = table[period_cols[0]]
++    if isinstance(labels, pd.DataFrame):
++        labels = labels.iloc[:, 0]
++    labels = labels.astype(str).str.strip()
++    alerts = []
++    for c in schema.colunas:
++        if c.tipo != "numerico" or c.zero_e_ausente or c.coluna not in table.columns:
++            continue
++        nums = pd.to_numeric(table[c.coluna], errors="coerce")
++        if nums.notna().sum() == 0 or not (nums.fillna(0) != 0).any():
++            continue
++        per = nums.groupby(labels).agg(lambda s: bool(s.notna().any() and (s.fillna(0) == 0).all()))
++        zeros = [str(k) for k, v in per.items() if v]
++        if zeros:
++            alerts.append(
++                f"Coluna '{c.coluna}': {len(zeros)} período(s) com 100% de zeros exatos "
++                f"(ex.: {', '.join(zeros[:2])}) enquanto há valores em outros. Se zero aqui significa "
++                "'sem dado' e não zero real, marque 'Zero = ausente' na tabela."
++            )
++    return alerts
++
++
+ def validate_schema_against_data(
+     table: pd.DataFrame,
+     schema: SheetSchema,
+@@ -697,6 +791,7 @@
+     validated = schema.model_copy(deep=True)
+     alerts: list[str] = []
+     mixed_units: list[str] = []
++    order_candidates: dict[str, dict[str, Any]] = {}
+ 
+     for col_schema in validated.colunas:
+         if col_schema.coluna not in table.columns:
+@@ -731,11 +826,22 @@
+             msg = _sync_categorical_period_order(table, col_schema)
+             if msg:
+                 alerts.append(msg)
++            cand = _period_order_candidates(table, col_schema, validated)
++            if cand:
++                order_candidates[col_schema.coluna] = cand
++                if cand["melhor"] != "ia":
++                    col_schema.confianca = "incerta"
++                    alerts.append(
++                        f"Coluna '{col_schema.coluna}': a ordem da IA deixa {cand['buracos']['ia']} buraco(s) "
++                        f"no meio da série de dados; a ordem '{cand['melhor']}' deixa "
++                        f"{cand['buracos'][cand['melhor']]}. Escolha a ordem correta antes de calcular."
++                    )
+ 
+         unit_warning = _detect_mixed_units(series, col_schema.coluna)
+         if unit_warning:
+             mixed_units.append(unit_warning)
+ 
++    alerts.extend(_zero_block_alerts(table, validated))
+     uncertain = [
+         c.coluna
+         for c in validated.colunas
+@@ -747,6 +853,7 @@
+         alertas_validacao=alerts,
+         colunas_incertas=uncertain,
+         avisos_unidades_mistas=mixed_units,
++        ordens_candidatas=order_candidates,
+     )
+ 
+ 
+--- a/executive_report.py
++++ b/executive_report.py
+@@ -24,6 +24,7 @@
+ import matplotlib.pyplot as plt
+ import numpy as np
+ import pandas as pd
++from matplotlib.ticker import FuncFormatter
+ from dotenv import load_dotenv
+ from fpdf import FPDF
+ from openai import APIConnectionError, APIError, AuthenticationError, OpenAI, RateLimitError
+@@ -78,12 +79,18 @@
+ 1. ZERO texto corrido longo: escreva apenas bullets curtos, diretos e orientados à decisão.
+ 2. ZERO dicas estruturais de planilha: NUNCA comente sobre nulos, formatação de células, cabeçalhos, linhas duplicadas ou qualidade da extração. Fale exclusivamente sobre o comportamento dos dados de negócio.
+ 3. Fidelidade numérica absoluta: cite APENAS valores que existam literalmente no JSON recebido (não faça contas mentais extras nem some itens por conta própria; use `concentracao_top2_percentual` ou `concentracao_top3_percentual` se quiser citar concentração).
+-4. Respeite o tipo de agregação: se `operacao` for 'media', refira-se sempre à média (nunca chame média de 'total')."""
++4. Respeite o tipo de agregação: se `operacao` for 'media', refira-se sempre à média (nunca chame média de 'total').
++5. Série temporal: "último período" é SEMPRE `ultimo_periodo_com_dado`, comparado a `periodo_anterior_com_dado`. Nunca contraponha o `valor_comparativo` de um período à variação de outro período.
++6. Se `ordem_suspeita` for true ou `lacunas_internas` > 0, NÃO conclua nada sobre tendência, pico ou vale temporal.
++7. Para relacionar valor e comparativo use somente `razao_valor_comparativo` (já calculada)."""
+ 
+ 
+ def _collect_numbers_from_json(obj: Any, bucket: set[float]) -> None:
+     if isinstance(obj, bool) or obj is None:
+         return
++    if isinstance(obj, str):  # anos/rótulos de período também são citáveis
++        bucket.update(_numbers_in_text(obj))
++        return
+     if isinstance(obj, (int, float)):
+         bucket.add(round(float(obj), 4))
+         bucket.add(round(float(obj), 2))
+@@ -97,23 +104,41 @@
+             _collect_numbers_from_json(item, bucket)
+ 
+ 
++_NUM_IN_TEXT_RE = re.compile(r"(?<![\w/-])[-+]?\d+(?:[.,]\d+)?(?:\s?%)?(?![\w/-])")
++
++
++def _numbers_in_text(text: str) -> list[float]:
++    out: list[float] = []
++    for tok in _NUM_IN_TEXT_RE.findall(text):
++        try:
++            out.append(float(tok.replace("%", "").strip().replace(",", ".")))
++        except ValueError:
++            continue
++    return out
++
++
+ def _audit_report_numbers(
+     content: ExecutiveReportContent, report_payload: dict[str, Any]
+ ) -> tuple[bool, list[float]]:
+     allowed: set[float] = set()
+     _collect_numbers_from_json(report_payload, allowed)
+ 
+-    missing: list[float] = []
++    # Audita o texto ESCRITO (síntese + inferências), não só a lista autodeclarada pela IA.
++    to_check: list[float] = []
++    for bullet in content.sintese_bullets:
++        to_check.extend(_numbers_in_text(bullet))
+     for item in content.inferencias:
+-        for num in item.valores_citados:
+-            val = float(num)
+-            candidates = {round(val, 4), round(val, 2), round(val, 1), round(abs(val), 2)}
+-            if not any(
+-                any(abs(c - a) <= max(0.05, abs(a) * 0.005) for a in allowed)
+-                for c in candidates
+-            ):
+-                if val not in missing:
+-                    missing.append(val)
++        to_check.extend(_numbers_in_text(item.inferencia))
++        to_check.extend(float(n) for n in item.valores_citados)
++
++    missing: list[float] = []
++    for val in to_check:
++        candidates = {round(val, 4), round(val, 2), round(val, 1), round(abs(val), 2)}
++        if not any(
++            any(abs(c - a) <= max(0.05, abs(a) * 0.005) for a in allowed) for c in candidates
++        ):
++            if val not in missing:
++                missing.append(val)
+ 
+     return len(missing) == 0, missing
+ 
+@@ -203,13 +228,32 @@
+     return f"{val:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+ 
+ 
++_SHORT_FMT = FuncFormatter(lambda v, _pos: _fmt_short(v))
++
++
++def _label_indices(vals: list[float]) -> set[int]:
++    """Rótulos de dados só nos pontos que importam: primeiro, último, máximo e mínimo."""
++    valid = [i for i, v in enumerate(vals) if not np.isnan(v)]
++    if not valid:
++        return set()
++    arr = np.array([vals[i] for i in valid])
++    return {valid[0], valid[-1], valid[int(arr.argmax())], valid[int(arr.argmin())]}
++
++
+ def _truncate_label(text: Any, max_len: int = 20) -> str:
+     s = str(text)
+     return s if len(s) <= max_len else s[: max_len - 1] + "…"
+ 
+ 
+-def build_report_charts(report: AnalysisReport) -> list[tuple[str, bytes]]:
+-    """Renderiza até 3 figuras compostas em alta resolução (180 DPI) focadas nos dados."""
++def build_report_charts(report: AnalysisReport, max_charts: int = 3) -> list[tuple[str, bytes]]:
++    """Seleciona e renderiza gráficos do catálogo conforme o perfil dos dados (0 tokens)."""
++    from charts_catalog import select_and_render  # import tardio: evita ciclo
++
++    return select_and_render(report, max_charts=max_charts)
++
++
++def _build_legacy_charts(report: AnalysisReport) -> list[tuple[str, bytes]]:
++    """Gráficos base (série temporal, ranking, cruzamento/distribuição) usados pelo catálogo."""
+     charts: list[tuple[str, bytes]] = []
+     plt.rcParams.update(
+         {
+@@ -230,7 +274,7 @@
+     ts = report.indicadores.get("serie_temporal")
+     if ts and ts.get("periodos"):
+         periods_data = ts["periodos"]
+-        labels = [_truncate_label(p["periodo"], 16) for p in periods_data]
++        labels = [_truncate_label(p["periodo"], 26) for p in periods_data]
+         vals = [np.nan if p["valor"] is None else float(p["valor"]) for p in periods_data]
+         comp_vals = (
+             [
+@@ -271,8 +315,9 @@
+         valid_mask = ~np.isnan(vals)
+         if valid_mask.any():
+             ax_top.fill_between(x, vals, alpha=0.10, color="#1E40AF", where=valid_mask)
++            keep = _label_indices(vals)
+             for xi, yi in zip(x, vals):
+-                if not np.isnan(yi):
++                if xi in keep and not np.isnan(yi):
+                     ax_top.annotate(
+                         _fmt_short(yi),
+                         (xi, yi),
+@@ -295,15 +340,19 @@
+             )
+ 
+         ax_top.set_title(
+-            f"Evolução Temporal — {ts['operacao'].capitalize()} de {ts['metrica']} ({ts['coluna_data']})",
++            f"Evolução Temporal — {ts['operacao'].capitalize()} de {ts['metrica']}",
+             loc="left",
+             color="#0F172A",
+-            pad=10,
++            pad=22,
+         )
+         ax_top.grid(axis="y", linestyle=":", alpha=0.55)
+         ax_top.spines["top"].set_visible(False)
+         ax_top.spines["right"].set_visible(False)
+-        ax_top.legend(frameon=False, fontsize=8, loc="upper left")
++        ax_top.yaxis.set_major_formatter(_SHORT_FMT)
++        ax_top.margins(y=0.14)
++        ax_top.legend(  # fora da área de dados: nunca sobre pontos/rótulos
++            frameon=False, fontsize=8, loc="lower left", bbox_to_anchor=(0.0, 1.0), ncol=2, borderaxespad=0.1
++        )
+ 
+         if ax_bot is not None:
+             bar_colors = [
+@@ -321,9 +370,9 @@
+         else:
+             target_ax = ax_top
+ 
+-        step = max(1, len(labels) // 12)
++        step = max(1, -(-len(labels) // 12))
+         target_ax.set_xticks(x[::step])
+-        target_ax.set_xticklabels(labels[::step], rotation=25, ha="right")
++        target_ax.set_xticklabels(labels[::step], rotation=35, ha="right")
+ 
+         fig.tight_layout()
+         buf = io.BytesIO()
+@@ -375,6 +424,7 @@
+             ax.grid(axis="x", linestyle=":", alpha=0.5)
+             ax.spines["top"].set_visible(False)
+             ax.spines["right"].set_visible(False)
++            ax.xaxis.set_major_formatter(_SHORT_FMT)
+ 
+         fig.tight_layout()
+         buf = io.BytesIO()
+@@ -394,7 +444,7 @@
+         col_labels = [_truncate_label(c, 16) for c in cross["colunas"]]
+ 
+         fig, ax = plt.subplots(figsize=(8.4, 3.1), dpi=180)
+-        im = ax.imshow(mat, cmap="Blues", aspect="auto")
++        im = ax.imshow(mat, cmap="Blues", aspect="auto", vmin=min(0.0, float(mat.min())))
+         ax.set_xticks(np.arange(len(col_labels)))
+         ax.set_yticks(np.arange(len(row_labels)))
+         ax.set_xticklabels(col_labels)
+@@ -416,12 +466,12 @@
+                 )
+ 
+         ax.set_title(
+-            f"Composição Cruzada: {cross['dimensao_linhas']} × {cross['dimensao_colunas']} ({cross['operacao']} de {cross['metrica']})",
++            f"Composição Cruzada (Top {len(row_labels)} × Top {len(col_labels)}): {cross['dimensao_linhas']} × {cross['dimensao_colunas']} ({cross['operacao']} de {cross['metrica']})",
+             loc="left",
+             color="#0F172A",
+             pad=10,
+         )
+-        fig.colorbar(im, ax=ax, fraction=0.025, pad=0.02)
++        fig.colorbar(im, ax=ax, fraction=0.025, pad=0.02).ax.yaxis.set_major_formatter(_SHORT_FMT)
+         fig.tight_layout()
+         buf = io.BytesIO()
+         fig.savefig(buf, format="png", bbox_inches="tight")
+@@ -547,7 +597,16 @@
+                 kpi_cards.append((f"Total - {primary}", _fmt_short(float(m_entry["total"]))))
+             elif m_entry:
+                 kpi_cards.append((f"Media - {primary}", _fmt_short(float(m_entry["media"]))))
+-        kpi_cards.append(("Registros Analisados", f"{summary.get('registros', 0):,}".replace(",", ".")))
++        n_total = int(summary.get("registros", 0))
++        n_metric = (
++            int(report.dataframe[primary].notna().sum())
++            if primary and primary in report.dataframe.columns
++            else n_total
++        )
++        reg_txt = f"{n_metric:,}".replace(",", ".")
++        if n_metric != n_total:
++            reg_txt += f" de {n_total:,}".replace(",", ".")
++        kpi_cards.append((f"Registros com {primary}" if primary else "Registros Analisados", reg_txt))
+         if summary.get("periodo_inicio") is not None:
+             p_ini, p_fim = summary["periodo_inicio"], summary["periodo_fim"]
+             p_txt = (
+@@ -569,9 +628,13 @@
+                 pdf.set_text_color(71, 85, 105)
+                 pdf.cell(card_w - 6, 4, _pdf_safe_text(k_lbl[:32]), ln=True)
+                 pdf.set_xy(x_pos + 3, start_y + 7)
+-                pdf.set_font("Helvetica", "B", 10.5)
+                 pdf.set_text_color(15, 23, 42)
+-                pdf.cell(card_w - 6, 6, _pdf_safe_text(k_val[:28]), ln=True)
++                fsize = 10.5
++                pdf.set_font("Helvetica", "B", fsize)
++                while fsize > 6.5 and pdf.get_string_width(_pdf_safe_text(k_val)) > card_w - 6:
++                    fsize -= 0.5  # encolhe a fonte em vez de cortar o texto
++                    pdf.set_font("Helvetica", "B", fsize)
++                pdf.cell(card_w - 6, 6, _pdf_safe_text(k_val), ln=True)
+             pdf.set_y(start_y + 19)
+ 
+     # Síntese Executiva (máximo 3 bullets curtos)
+@@ -585,6 +648,21 @@
+         pdf.multi_cell(178, 4.8, _pdf_safe_text(f"- {bullet}"))
+     pdf.ln(2)
+ 
++    notes: list[str] = []
++    if report is not None:
++        ts_info = report.indicadores.get("serie_temporal") or {}
++        if ts_info.get("ordem_suspeita"):
++            notes.append("a ordem cronologica dos periodos pode estar errada (buracos no meio da serie)")
++        for conv in report.conversoes:
++            if conv.get("conversao") == "zeros_como_ausentes":
++                notes.append(f"zeros da coluna '{conv['coluna']}' tratados como ausentes por decisao do usuario")
++    if notes:
++        pdf.set_font("Helvetica", "I", 8)
++        pdf.set_text_color(146, 64, 14)
++        pdf.multi_cell(0, 4.2, _pdf_safe_text("Nota metodologica: " + "; ".join(notes) + "."))
++        pdf.set_text_color(30, 41, 59)
++        pdf.ln(1)
++
+     # 3 Gráficos Compostos
+     if report is not None:
+         charts = build_report_charts(report)
+--- a/app.py
++++ b/app.py
+@@ -373,6 +373,24 @@
+ for unit_warn in validation.avisos_unidades_mistas:
+     st.info(unit_warn)
+ 
++# Escolha da ordem cronológica (fora do form para reagir na hora). Mostra a evidência objetiva:
++# quantos buracos cada ordem candidata deixa no meio da série de dados.
++order_choice: dict[str, str] = {}
++_ORDER_LABELS = {"ia": "Ordem sugerida pela IA", "alfanumerica": "Alfanumérica dos rótulos", "aparicao": "Ordem de aparição na planilha"}
++for _col, _cand in validation.ordens_candidatas.items():
++    _opts = list(_cand["candidatas"].keys())
++    order_choice[_col] = st.radio(
++        f"Ordem cronológica de `{_col}`",
++        options=_opts,
++        index=_opts.index(_cand["melhor"]),
++        format_func=lambda k, c=_cand: (
++            f"{_ORDER_LABELS[k]} - começa em {c['candidatas'][k][0]}, "
++            f"termina em {c['candidatas'][k][-1]} ({c['buracos'][k]} buraco(s) na série)"
++        ),
++        key=f"order_choice:{triage_sig}:{_col}",
++        horizontal=False,
++    )
++
+ with st.form(key=f"confirm_form:{triage_sig}"):
+     st.caption(
+         "Os cálculos e gráficos só são executados após você revisar a tabela abaixo e clicar em **Confirmar Esquema e Calcular**."
+@@ -399,6 +417,7 @@
+                 "agregacao": _describe_aggregation_rule(tipo_val, papel_val),
+                 "formato_numero": c_obj.formato_numero if c_obj else "neutro",
+                 "formato_data": c_obj.formato_data if c_obj else "neutro",
++                "zero_ausente": bool(c_obj.zero_e_ausente) if c_obj else False,
+                 "justificativa": c_obj.justificativa if c_obj else "Revise manualmente.",
+             }
+         )
+@@ -418,6 +437,7 @@
+             "agregacao": st.column_config.TextColumn("Regra de Cálculo"),
+             "formato_numero": st.column_config.SelectboxColumn("Formato Número", options=FORMATO_NUM_OPTIONS, required=True),
+             "formato_data": st.column_config.SelectboxColumn("Formato Data", options=FORMATO_DATA_OPTIONS, required=True),
++            "zero_ausente": st.column_config.CheckboxColumn("Zero = ausente", help="Marque se zero exato significa 'dado não lançado' (e não zero real). Só vale para colunas numéricas."),
+             "justificativa": st.column_config.TextColumn("Observação"),
+         },
+     )
+@@ -442,6 +462,7 @@
+                 papel=papel_r,
+                 formato_numero=str(row["formato_numero"]) if tipo_r == "numerico" else "neutro",
+                 formato_data=str(row["formato_data"]) if tipo_r == "data" else "neutro",
++                zero_e_ausente=bool(row["zero_ausente"]) if tipo_r == "numerico" else False,
+                 confianca="alta",
+                 justificativa=str(row["justificativa"]),
+                 ordem_periodos=orig_c.ordem_periodos if orig_c else [],
+@@ -500,12 +521,19 @@
+                     "Ajuste a numeração se necessário e marque **Agregado (YTD/Total)** nos rótulos que não devem entrar na linha de evolução."
+                 )
+                 order_map = {p.rotulo: p for p in c_item.ordem_periodos}
++                _mode = order_choice.get(c_item.coluna)
++                _cand = validation.ordens_candidatas.get(c_item.coluna)
++                _rank = (
++                    {l: i for i, l in enumerate(_cand["candidatas"][_mode], start=1)}
++                    if _cand and _mode
++                    else {}
++                )
+                 p_rows = []
+                 for idx_p, lbl in enumerate(unique_vals, start=1):
+                     existing_p = order_map.get(lbl)
+                     p_rows.append(
+                         {
+-                            "ordem": existing_p.ordem if existing_p else idx_p,
++                            "ordem": _rank.get(lbl, (len(_rank) + idx_p) if _rank else (existing_p.ordem if existing_p else idx_p)),
+                             "rotulo": lbl,
+                             "eh_agregado": existing_p.eh_agregado if existing_p else False,
+                         }
+@@ -521,7 +549,7 @@
+                         "rotulo": st.column_config.TextColumn("Rótulo na Planilha"),
+                         "eh_agregado": st.column_config.CheckboxColumn("Agregado (YTD/Total)"),
+                     },
+-                    key=f"period_order:{triage_sig}:{c_item.coluna}",
++                    key=f"period_order:{triage_sig}:{c_item.coluna}:{order_choice.get(c_item.coluna, '')}",
+                 )
+             else:
+                 st.info(
+--- a/charts_catalog.py
++++ b/charts_catalog.py
+@@ -0,0 +1,379 @@
++"""Catálogo de gráficos com seleção determinística pelo PERFIL dos dados (0 tokens).
++
++Princípios:
++- Nenhuma regra depende de nome de coluna, idioma, domínio ou rótulo. O seletor olha só para a
++  FORMA dos dados: tipos/papéis do esquema confirmado, cardinalidades, nº de períodos válidos,
++  sobreposição entre métrica e comparativa, correlação numérica.
++- Cada entrada do catálogo é (id, família, pontuação, render). Para adicionar um gráfico novo,
++  basta registrar uma entrada em `_entries()`.
++- Limiares ficam em `CONFIG` (um único lugar), não espalhados pelo código.
++- A seleção ocupa "vagas" por família: 1) tempo, 2) estrutura/concentração, 3+) explicação.
++"""
++from __future__ import annotations
++
++import io
++import re
++from dataclasses import dataclass, field
++from typing import Any, Callable
++
++import matplotlib
++
++matplotlib.use("Agg")
++import matplotlib.pyplot as plt
++import numpy as np
++import pandas as pd
++
++from analyzer import AnalysisReport
++from executive_report import _SHORT_FMT, _build_legacy_charts, _fmt_short, _truncate_label
++
++CONFIG = {
++    "PARETO_MIN_CATEGORIES": 8,    # só faz sentido Pareto com muitas categorias
++    "PARETO_TOP": 15,
++    "COMPOSITION_TOP": 5,
++    "COMPOSITION_MAX_CATEGORIES": 30,
++    "MIN_PERIODS_COMPOSITION": 3,
++    "MAX_PERIODS_COMPOSITION": 24,
++    "MIN_PAIRS_SCATTER": 30,
++    "CORR_MIN": 0.30,
++    "SCATTER_MAX_POINTS": 3000,
++    "NEGATIVE_SHARE_TOLERANCE": 0.05,
++    "CONTRIBUTION_EACH_SIDE": 4,
++}
++
++_BLUE, _TEAL, _AMBER, _GREEN, _RED = "#1D4ED8", "#0F766E", "#D97706", "#16A34A", "#DC2626"
++_PALETTE = ["#1D4ED8", "#0F766E", "#D97706", "#7C3AED", "#DB2777", "#64748B"]
++
++
++@dataclass
++class Ctx:
++    report: AnalysisReport
++    df: pd.DataFrame
++    ts: dict[str, Any] | None
++    primary: str | None
++    additive: bool
++    agg: str
++    cat_dims: list[str]
++    period_of_row: pd.Series | None
++    cache: dict[str, Any] = field(default_factory=dict)
++
++
++def _png(fig) -> bytes:
++    fig.tight_layout()
++    buf = io.BytesIO()
++    fig.savefig(buf, format="png", bbox_inches="tight")
++    plt.close(fig)
++    return buf.getvalue()
++
++
++def _style(ax) -> None:
++    ax.spines["top"].set_visible(False)
++    ax.spines["right"].set_visible(False)
++
++
++def _build_ctx(report: AnalysisReport) -> Ctx:
++    df = report.dataframe
++    ts = report.indicadores.get("serie_temporal")
++    primary = report.resumo.get("metrica_principal")
++    additive = report.resumo.get("operacao_metrica_principal") == "soma"
++
++    period_of_row = None
++    if ts and ts.get("coluna_data") in df.columns:
++        col = df[ts["coluna_data"]]
++        if ts.get("granularidade") == "mensal":
++            period_of_row = col.dt.to_period("M").astype(str).where(col.notna())
++        else:
++            period_of_row = col.astype(str).str.strip().where(col.notna())
++
++    ranked = [r["coluna"] for r in report.indicadores.get("por_categoria", []) if r.get("coluna") in df.columns]
++    period_col = ts.get("coluna_data") if ts else None
++    others = [
++        p.coluna
++        for p in report.colunas
++        if p.tipo == "categorico" and p.papel != "periodo" and p.coluna not in ranked and 2 <= p.distintos
++    ]
++    cat_dims = [c for c in [*ranked, *others] if c != period_col]
++    return Ctx(report, df, ts, primary, additive, "sum" if additive else "mean", cat_dims, period_of_row)
++
++
++def _distinct(ctx: Ctx, dim: str) -> int:
++    return int(ctx.df[dim].nunique(dropna=True))
++
++
++def _first_dim(ctx: Ctx, lo: int, hi: int | None = None) -> str | None:
++    for d in ctx.cat_dims:
++        n = _distinct(ctx, d)
++        if n >= lo and (hi is None or n <= hi):
++            return d
++    return None
++
++
++def _valid_period_labels(ctx: Ctx) -> list[str]:
++    if not ctx.ts:
++        return []
++    return [p["periodo"] for p in ctx.ts["periodos"] if p.get("valor") is not None]
++
++
++# ---------------------------------------------------------------------------
++# Gráficos novos
++# ---------------------------------------------------------------------------
++def _score_attainment(ctx: Ctx) -> float:
++    rows = (ctx.ts or {}).get("razao_valor_comparativo") or []
++    return 0.95 if len(rows) >= 2 else 0.0
++
++
++def _render_attainment(ctx: Ctx):
++    ts = ctx.ts
++    rows = ts["razao_valor_comparativo"]
++    labels = [_truncate_label(r["periodo"], 26) for r in rows]
++    vals = [r["razao_percentual"] for r in rows]
++    fig, ax = plt.subplots(figsize=(8.4, 2.9), dpi=180)
++    ax.bar(labels, vals, color=[_GREEN if v >= 100 else _RED for v in vals], alpha=0.85, width=0.55)
++    ax.axhline(100, color="#64748B", linewidth=0.9, linestyle="--")
++    for i, v in enumerate(vals):
++        ax.annotate(f"{v:.1f}%".replace(".", ","), (i, v), textcoords="offset points", xytext=(0, 4), ha="center", fontsize=7.5)
++    ax.set_title(
++        f"{ts['metrica']} ÷ {ts['metrica_comparativa']} (%) nos períodos com ambos", loc="left", color="#0F172A"
++    )
++    ax.margins(y=0.18)
++    plt.setp(ax.get_xticklabels(), rotation=25 if len(vals) > 6 else 0, ha="right" if len(vals) > 6 else "center")
++    _style(ax)
++    return "Realizado vs Comparativo", _png(fig)
++
++
++def _score_contribution(ctx: Ctx) -> float:
++    ts = ctx.ts or {}
++    if not (ts.get("ultimo_periodo_com_dado") and ts.get("periodo_anterior_com_dado")):
++        return 0.0
++    if ctx.period_of_row is None or not ctx.primary:
++        return 0.0
++    return 0.9 if _first_dim(ctx, 3) else 0.0
++
++
++def _render_contribution(ctx: Ctx):
++    last, prev = ctx.ts["ultimo_periodo_com_dado"], ctx.ts["periodo_anterior_com_dado"]
++    dim = _first_dim(ctx, 3)
++    sub = ctx.df.assign(_p=ctx.period_of_row)
++    sub = sub[sub["_p"].isin([last, prev])]
++    piv = sub.groupby([dim, "_p"])[ctx.primary].agg(ctx.agg).unstack("_p").reindex(columns=[prev, last]).fillna(0.0)
++    delta = (piv[last] - piv[prev]).sort_values()
++    k = CONFIG["CONTRIBUTION_EACH_SIDE"]
++    pick = pd.concat([delta.head(k), delta.tail(k)])
++    pick = pick[~pick.index.duplicated()]
++    pick = pick[pick != 0]
++    if len(pick) < 2:
++        return None
++    fig, ax = plt.subplots(figsize=(8.4, max(2.4, 0.38 * len(pick) + 1.0)), dpi=180)
++    names = [_truncate_label(i, 28) for i in pick.index]
++    ax.barh(names, pick.values, color=[_GREEN if v >= 0 else _RED for v in pick.values], alpha=0.85, height=0.62)
++    span = float(np.abs(pick.values).max()) or 1.0
++    for i, v in enumerate(pick.values):
++        ax.text(v + (span * 0.02 if v >= 0 else -span * 0.02), i, _fmt_short(v), va="center", ha="left" if v >= 0 else "right", fontsize=7.2)
++    ax.axvline(0, color="#64748B", linewidth=0.8)
++    ax.set_xlim(min(0, pick.min()) - span * 0.18, max(0, pick.max()) + span * 0.18)
++    ax.xaxis.set_major_formatter(_SHORT_FMT)
++    total = float(delta.sum())
++    ax.set_title(
++        f"O que explica a variação {_truncate_label(prev, 18)} → {_truncate_label(last, 18)} "
++        f"por {dim} (total {_fmt_short(total)})",
++        loc="left", color="#0F172A",
++    )
++    ax.grid(axis="x", linestyle=":", alpha=0.5)
++    _style(ax)
++    return "Contribuição para a Variação", _png(fig)
++
++
++def _score_pareto(ctx: Ctx) -> float:
++    if not (ctx.additive and ctx.primary):
++        return 0.0
++    return 0.65 if _first_dim(ctx, CONFIG["PARETO_MIN_CATEGORIES"]) else 0.0
++
++
++def _render_pareto(ctx: Ctx):
++    dim = _first_dim(ctx, CONFIG["PARETO_MIN_CATEGORIES"])
++    g = ctx.df.groupby(dim)[ctx.primary].sum().sort_values(ascending=False)
++    total = float(g.sum())
++    if total <= 0 or abs(float(g[g < 0].sum())) > CONFIG["NEGATIVE_SHARE_TOLERANCE"] * total:
++        return None
++    top = g.head(CONFIG["PARETO_TOP"])
++    cum = top.cumsum() / total * 100
++    fig, ax = plt.subplots(figsize=(8.4, 3.1), dpi=180)
++    ax.bar([_truncate_label(i, 14) for i in top.index], top.values, color=_BLUE, alpha=0.88, width=0.65)
++    ax.yaxis.set_major_formatter(_SHORT_FMT)
++    ax2 = ax.twinx()
++    ax2.plot(range(len(top)), cum.values, color=_AMBER, marker="o", markersize=3.5, linewidth=1.6)
++    ax2.axhline(80, color="#64748B", linewidth=0.8, linestyle=":")
++    ax2.set_ylim(0, 105)
++    ax2.set_ylabel("% acumulado", fontsize=7.5)
++    n80 = int((cum < 80).sum()) + 1
++    ax.set_title(f"Pareto de {dim}: {n80} de {len(g)} categorias somam 80% ({ctx.primary})", loc="left", color="#0F172A")
++    plt.setp(ax.get_xticklabels(), rotation=35, ha="right")
++    ax.grid(axis="y", linestyle=":", alpha=0.5)
++    _style(ax)
++    ax2.spines["top"].set_visible(False)
++    return "Concentração Acumulada (Pareto)", _png(fig)
++
++
++def _score_composition(ctx: Ctx) -> float:
++    if not (ctx.additive and ctx.primary) or ctx.period_of_row is None:
++        return 0.0
++    if len(_valid_period_labels(ctx)) < CONFIG["MIN_PERIODS_COMPOSITION"]:
++        return 0.0
++    return 0.7 if _first_dim(ctx, 2, CONFIG["COMPOSITION_MAX_CATEGORIES"]) else 0.0
++
++
++def _render_composition(ctx: Ctx):
++    dim = _first_dim(ctx, 2, CONFIG["COMPOSITION_MAX_CATEGORIES"])
++    labels = _valid_period_labels(ctx)[-CONFIG["MAX_PERIODS_COMPOSITION"]:]
++    sub = ctx.df.assign(_p=ctx.period_of_row)
++    sub = sub[sub["_p"].isin(labels)]
++    piv = sub.groupby(["_p", dim])[ctx.primary].sum().unstack(dim).reindex(labels).fillna(0.0)
++    total = float(piv.values.sum())
++    if total <= 0 or abs(float(piv.values[piv.values < 0].sum())) > CONFIG["NEGATIVE_SHARE_TOLERANCE"] * total:
++        return None
++    keep = piv.sum().sort_values(ascending=False).head(CONFIG["COMPOSITION_TOP"]).index
++    out = piv[keep].copy()
++    rest = piv.drop(columns=keep).sum(axis=1)
++    if float(rest.sum()) > 0:
++        out["Outros"] = rest
++    share = out.div(out.sum(axis=1).replace(0, np.nan), axis=0).fillna(0) * 100
++    fig, ax = plt.subplots(figsize=(8.4, 3.2), dpi=180)
++    bottom = np.zeros(len(share))
++    for i, col in enumerate(share.columns):
++        ax.bar(range(len(share)), share[col].values, bottom=bottom, color=_PALETTE[i % len(_PALETTE)], width=0.8, label=_truncate_label(col, 18))
++        bottom += share[col].values
++    step = max(1, -(-len(share) // 12))
++    ax.set_xticks(range(0, len(share), step))
++    ax.set_xticklabels([_truncate_label(l, 26) for l in share.index[::step]], rotation=35, ha="right")
++    ax.set_ylim(0, 100)
++    ax.set_ylabel("% do total", fontsize=7.5)
++    ax.set_title(f"Composição por {dim} ao longo do tempo (% de {ctx.primary})", loc="left", color="#0F172A")
++    ax.legend(frameon=False, fontsize=7.5, loc="center left", bbox_to_anchor=(1.01, 0.5))
++    _style(ax)
++    return "Composição ao Longo do Tempo", _png(fig)
++
++
++def _best_scatter(ctx: Ctx) -> tuple[str, float, int] | None:
++    if "scatter" in ctx.cache:
++        return ctx.cache["scatter"]
++    best = None
++    if ctx.primary:
++        for p in ctx.report.colunas:
++            if p.tipo != "numerico" or p.coluna == ctx.primary or p.coluna not in ctx.df.columns:
++                continue
++            pair = ctx.df[[ctx.primary, p.coluna]].dropna()
++            if len(pair) < CONFIG["MIN_PAIRS_SCATTER"] or pair.iloc[:, 0].std() == 0 or pair.iloc[:, 1].std() == 0:
++                continue
++            r = float(pair.iloc[:, 0].corr(pair.iloc[:, 1]))
++            if not np.isnan(r) and (best is None or abs(r) > abs(best[1])):
++                best = (p.coluna, r, len(pair))
++    ctx.cache["scatter"] = best
++    return best
++
++
++def _score_scatter(ctx: Ctx) -> float:
++    b = _best_scatter(ctx)
++    return 0.3 + 0.6 * abs(b[1]) if b and abs(b[1]) >= CONFIG["CORR_MIN"] else 0.0
++
++
++def _render_scatter(ctx: Ctx):
++    other, r, n = _best_scatter(ctx)
++    pair = ctx.df[[other, ctx.primary]].dropna()
++    if len(pair) > CONFIG["SCATTER_MAX_POINTS"]:
++        pair = pair.sample(CONFIG["SCATTER_MAX_POINTS"], random_state=0)
++    fig, ax = plt.subplots(figsize=(8.4, 3.1), dpi=180)
++    ax.scatter(pair[other], pair[ctx.primary], s=9, alpha=0.35, color=_BLUE, edgecolor="none")
++    slope, intercept = np.polyfit(pair[other], pair[ctx.primary], 1)
++    xs = np.array([pair[other].min(), pair[other].max()])
++    ax.plot(xs, slope * xs + intercept, color=_AMBER, linewidth=1.5)
++    ax.set_xlabel(other, fontsize=8)
++    ax.set_ylabel(ctx.primary, fontsize=8)
++    ax.xaxis.set_major_formatter(_SHORT_FMT)
++    ax.yaxis.set_major_formatter(_SHORT_FMT)
++    ax.set_title(f"{ctx.primary} × {other} (correlação r = {r:.2f}, n = {n})".replace(".", ","), loc="left", color="#0F172A")
++    ax.grid(linestyle=":", alpha=0.4)
++    _style(ax)
++    return "Relação entre Métricas", _png(fig)
++
++
++# ---------------------------------------------------------------------------
++# Seleção
++# ---------------------------------------------------------------------------
++_NEW_ENTRIES: list[tuple[str, str, Callable[[Ctx], float], Callable[[Ctx], Any]]] = [
++    ("attainment", "explicacao", _score_attainment, _render_attainment),
++    ("contribution", "explicacao", _score_contribution, _render_contribution),
++    ("pareto", "estrutura", _score_pareto, _render_pareto),
++    ("composition", "tempo", _score_composition, _render_composition),
++    ("scatter", "explicacao", _score_scatter, _render_scatter),
++]
++
++
++def _strip_number(title: str) -> str:
++    return re.sub(r"^\d+\.\s*", "", title)
++
++
++def select_and_render(report: AnalysisReport, max_charts: int = 3) -> list[tuple[str, bytes]]:
++    legacy = _build_legacy_charts(report)
++    plt.rcParams.update({"font.sans-serif": "DejaVu Sans"})
++    ctx = _build_ctx(report)
++
++    ready: dict[str, tuple[str, bytes]] = {}
++    scores: dict[str, tuple[float, str]] = {}
++    for title, png in legacy:
++        t = _strip_number(title)
++        if t.startswith("Evolução Temporal"):
++            ready["timeseries"], scores["timeseries"] = (t, png), (1.0, "tempo")
++        elif t.startswith("Concentração"):
++            ready["ranking"], scores["ranking"] = (t, png), (0.9, "estrutura")
++        elif t.startswith("Composição Cruzada"):
++            ready["cross"], scores["cross"] = (t, png), (0.8, "explicacao")
++        else:  # boxplot por grupo / histograma
++            ready["distribution"], scores["distribution"] = (t, png), (0.45, "explicacao")
++    new_fns: dict[str, Callable[[Ctx], Any]] = {}
++    for cid, family, score_fn, render_fn in _NEW_ENTRIES:
++        sc = score_fn(ctx)
++        if sc > 0:
++            scores[cid], new_fns[cid] = (sc, family), render_fn
++
++    def get(cid: str):
++        if cid in ready:
++            return ready[cid]
++        if cid in new_fns:
++            try:
++                res = new_fns[cid](ctx)
++            except Exception:  # um gráfico opcional nunca derruba o relatório
++                res = None
++            if res:
++                ready[cid] = res
++                return res
++        scores.pop(cid, None)
++        return None
++
++    chosen: list[tuple[str, tuple[str, bytes]]] = []
++
++    def take(cid: str) -> bool:
++        res = get(cid)
++        if res and cid not in {c for c, _ in chosen}:
++            chosen.append((cid, res))
++            return True
++        return False
++
++    # Vaga 1: tempo | Vaga 2: estrutura
++    take("timeseries") or take("composition")
++    take("ranking") or take("pareto")
++    # Demais vagas: maior pontuação restante (Pareto perde peso se já há ranking)
++    while len(chosen) < max_charts:
++        taken = {c for c, _ in chosen}
++        pool = {
++            c: s * (0.5 if c == "pareto" and "ranking" in taken else 1.0)
++            for c, (s, _) in scores.items()
++            if c not in taken
++        }
++        if not pool:
++            break
++        for cid in sorted(pool, key=pool.get, reverse=True):
++            if take(cid):
++                break
++        else:
++            break
++
++    return [(f"{i}. {res[0]}", res[1]) for i, (_, res) in enumerate(chosen[:max_charts], start=1)]
+--- a/tests/test_analyzer_v2.py
++++ b/tests/test_analyzer_v2.py
+@@ -253,3 +253,70 @@
+     ok, missing = _audit_report_numbers(content, {"resumo": {"registros": 10}})
+     assert ok is False
+     assert missing == [999999.0]
++
++
++# ---------------------------------------------------------------------------
++# Regressões genéricas (sem nomes/rótulos de domínio nas regras; só estrutura dos dados)
++# ---------------------------------------------------------------------------
++def _two_cycle_df():
++    keys = []
++    for cyc in ("C1", "C2"):
++        keys += [f"{cyc}-11-x", f"{cyc}-12-y", f"{cyc}-01-z", f"{cyc}-02-w"]
++    real = {k: float(10 + n) for n, k in enumerate(keys)}
++    real["C2-11-x"] = real["C2-12-y"] = None  # ainda sem realizado no começo do ciclo 2
++    return pd.DataFrame(
++        {"P": keys, "Real": [real[k] for k in keys], "Ref": [0.0 if k.startswith("C1") else 70.0 for k in keys]}
++    )
++
++
++def _two_cycle_schema(order, zero_flag=False):
++    return SheetSchema(
++        metrica_principal="Real",
++        coluna_data_principal="P",
++        colunas=[
++            ColumnSchema(coluna="P", tipo="categorico", papel="periodo", confianca="alta", justificativa="p",
++                         ordem_periodos=[PeriodOrderItem(rotulo=l, ordem=i + 1) for i, l in enumerate(order)]),
++            ColumnSchema(coluna="Real", tipo="numerico", papel="quantidade", confianca="alta", justificativa="v"),
++            ColumnSchema(coluna="Ref", tipo="numerico", papel="quantidade", confianca="alta",
++                         justificativa="v", zero_e_ausente=zero_flag),
++        ],
++    )
++
++
++def test_validation_exposes_order_candidates_but_never_replaces_ai_order():
++    from schema_inference import validate_schema_against_data
++
++    df = _two_cycle_df()
++    ai_order = list(dict.fromkeys(df["P"]))
++    res = validate_schema_against_data(df, _two_cycle_schema(ai_order))
++    kept = [o.rotulo for o in sorted(res.schema_validado.colunas[0].ordem_periodos, key=lambda o: o.ordem)]
++    assert kept == ai_order                       # nada é sobrescrito em silêncio
++    cand = res.ordens_candidatas["P"]
++    assert cand["buracos"]["ia"] > cand["buracos"]["alfanumerica"] == 0
++    assert cand["melhor"] == "alfanumerica"
++    assert "P" in res.colunas_incertas            # exige decisão humana
++    assert any("zeros exatos" in a for a in res.alertas_validacao)  # alerta de zeros em bloco
++
++
++def test_zero_is_missing_only_when_confirmed_and_analyzer_flags_bad_order():
++    df = _two_cycle_df()
++    order = sorted(df["P"])
++    off = analyze_dataframe(df, _two_cycle_schema(order, zero_flag=False)).indicadores["serie_temporal"]
++    assert off["periodos"][0]["valor_comparativo"] == 0.0     # sem decisão do usuário, zero é zero
++    rep = analyze_dataframe(df, _two_cycle_schema(order, zero_flag=True))
++    on = rep.indicadores["serie_temporal"]
++    assert on["periodos"][0]["valor_comparativo"] is None and on["periodos"][-1]["valor_comparativo"] == 70.0
++    assert any(c.get("conversao") == "zeros_como_ausentes" for c in rep.conversoes)
++    assert on["ordem_suspeita"] is False and on["lacunas_internas"] == 0
++    bad = analyze_dataframe(df, _two_cycle_schema(list(dict.fromkeys(df["P"])))).indicadores["serie_temporal"]
++    assert bad["ordem_suspeita"] is True and bad["lacunas_internas"] > 0
++
++
++def test_chart_catalog_returns_distinct_charts_without_crashing():
++    from executive_report import build_report_charts
++
++    df = _two_cycle_df()
++    rep = analyze_dataframe(df, _two_cycle_schema(sorted(df["P"]), zero_flag=True))
++    charts = build_report_charts(rep)
++    assert 1 <= len(charts) <= 3 and len({t for t, _ in charts}) == len(charts)
++    assert all(png[:4] == b"\x89PNG" for _, png in charts)
+</file>
 
 <file path="tests/test_analyzer_v2.py">
 import pandas as pd
@@ -315,6 +1734,73 @@ def test_audit_report_numbers_catches_hallucinated_figures():
     ok, missing = _audit_report_numbers(content, {"resumo": {"registros": 10}})
     assert ok is False
     assert missing == [999999.0]
+
+
+# ---------------------------------------------------------------------------
+# Regressões genéricas (sem nomes/rótulos de domínio nas regras; só estrutura dos dados)
+# ---------------------------------------------------------------------------
+def _two_cycle_df():
+    keys = []
+    for cyc in ("C1", "C2"):
+        keys += [f"{cyc}-11-x", f"{cyc}-12-y", f"{cyc}-01-z", f"{cyc}-02-w"]
+    real = {k: float(10 + n) for n, k in enumerate(keys)}
+    real["C2-11-x"] = real["C2-12-y"] = None  # ainda sem realizado no começo do ciclo 2
+    return pd.DataFrame(
+        {"P": keys, "Real": [real[k] for k in keys], "Ref": [0.0 if k.startswith("C1") else 70.0 for k in keys]}
+    )
+
+
+def _two_cycle_schema(order, zero_flag=False):
+    return SheetSchema(
+        metrica_principal="Real",
+        coluna_data_principal="P",
+        colunas=[
+            ColumnSchema(coluna="P", tipo="categorico", papel="periodo", confianca="alta", justificativa="p",
+                         ordem_periodos=[PeriodOrderItem(rotulo=l, ordem=i + 1) for i, l in enumerate(order)]),
+            ColumnSchema(coluna="Real", tipo="numerico", papel="quantidade", confianca="alta", justificativa="v"),
+            ColumnSchema(coluna="Ref", tipo="numerico", papel="quantidade", confianca="alta",
+                         justificativa="v", zero_e_ausente=zero_flag),
+        ],
+    )
+
+
+def test_validation_exposes_order_candidates_but_never_replaces_ai_order():
+    from schema_inference import validate_schema_against_data
+
+    df = _two_cycle_df()
+    ai_order = list(dict.fromkeys(df["P"]))
+    res = validate_schema_against_data(df, _two_cycle_schema(ai_order))
+    kept = [o.rotulo for o in sorted(res.schema_validado.colunas[0].ordem_periodos, key=lambda o: o.ordem)]
+    assert kept == ai_order                       # nada é sobrescrito em silêncio
+    cand = res.ordens_candidatas["P"]
+    assert cand["buracos"]["ia"] > cand["buracos"]["alfanumerica"] == 0
+    assert cand["melhor"] == "alfanumerica"
+    assert "P" in res.colunas_incertas            # exige decisão humana
+    assert any("zeros exatos" in a for a in res.alertas_validacao)  # alerta de zeros em bloco
+
+
+def test_zero_is_missing_only_when_confirmed_and_analyzer_flags_bad_order():
+    df = _two_cycle_df()
+    order = sorted(df["P"])
+    off = analyze_dataframe(df, _two_cycle_schema(order, zero_flag=False)).indicadores["serie_temporal"]
+    assert off["periodos"][0]["valor_comparativo"] == 0.0     # sem decisão do usuário, zero é zero
+    rep = analyze_dataframe(df, _two_cycle_schema(order, zero_flag=True))
+    on = rep.indicadores["serie_temporal"]
+    assert on["periodos"][0]["valor_comparativo"] is None and on["periodos"][-1]["valor_comparativo"] == 70.0
+    assert any(c.get("conversao") == "zeros_como_ausentes" for c in rep.conversoes)
+    assert on["ordem_suspeita"] is False and on["lacunas_internas"] == 0
+    bad = analyze_dataframe(df, _two_cycle_schema(list(dict.fromkeys(df["P"])))).indicadores["serie_temporal"]
+    assert bad["ordem_suspeita"] is True and bad["lacunas_internas"] > 0
+
+
+def test_chart_catalog_returns_distinct_charts_without_crashing():
+    from executive_report import build_report_charts
+
+    df = _two_cycle_df()
+    rep = analyze_dataframe(df, _two_cycle_schema(sorted(df["P"]), zero_flag=True))
+    charts = build_report_charts(rep)
+    assert 1 <= len(charts) <= 3 and len({t for t, _ in charts}) == len(charts)
+    assert all(png[:4] == b"\x89PNG" for _, png in charts)
 </file>
 
 <file path="tests/test_data_processor.py">
@@ -947,6 +2433,10 @@ def prepare_analysis_frame(
         series, kind, role, notes = _apply_column_schema(
             name, source.iloc[:, position], col_schema
         )
+        if kind == "numerico" and getattr(col_schema, "zero_e_ausente", False):
+            n_zero = int((series == 0).sum())
+            series = series.where(series != 0)  # zero = "não lançado" (decisão confirmada pelo usuário)
+            notes = [*notes, _note(name, "zeros_como_ausentes", quantidade=n_zero)]
         conversions.extend(notes)
         cleaned[name] = series
         filled = int(series.notna().sum())
@@ -1191,6 +2681,22 @@ def _cross_tabulation(
     }
 
 
+def _internal_gaps(values: list[float | None]) -> int:
+    """Lacunas (None) ENTRE o primeiro e o último ponto com dado."""
+    idx = [i for i, v in enumerate(values) if v is not None]
+    return 0 if len(idx) < 2 else sum(1 for v in values[idx[0] : idx[-1] + 1] if v is None)
+
+
+def _ratio_to_comparative(period_items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Razão valor/comparativo (%) nos períodos em que AMBOS existem e o comparativo != 0."""
+    out = []
+    for p in period_items:
+        v, c = p.get("valor"), p.get("valor_comparativo")
+        if v is not None and c not in (None, 0):
+            out.append({"periodo": p["periodo"], "razao_percentual": v / c * 100})
+    return out
+
+
 def _time_series(
     df: pd.DataFrame,
     profiles: list[ColumnProfile],
@@ -1271,6 +2777,9 @@ def _time_series(
             "metrica_comparativa": comparative.coluna if comparative else None,
             "operacao": op_label,
             "granularidade": "mensal",
+            "ultimo_periodo_com_dado": valid_pairs[-1][0] if valid_pairs else None,
+            "periodo_anterior_com_dado": valid_pairs[-2][0] if len(valid_pairs) >= 2 else None,
+            "razao_valor_comparativo": _ratio_to_comparative(period_items),
             "inicio": dates[valid].min(),
             "fim": last_date,
             "registros_sem_data": int((~valid).sum()),
@@ -1348,12 +2857,26 @@ def _time_series(
     best_p = max(valid_pairs, key=lambda x: x[1])[0] if valid_pairs else None
     worst_p = min(valid_pairs, key=lambda x: x[1])[0] if valid_pairs else None
 
+    # Diagnóstico de ordem (neutro): outra ordenação candidata deixaria menos buracos no meio?
+    by_label = {p["periodo"]: p["valor"] for p in period_items}
+    chosen_labels = [p["periodo"] for p in period_items]
+    gaps_chosen = _internal_gaps([by_label[l] for l in chosen_labels])
+    alt_orders = [sorted(chosen_labels, key=_natural_sort_key)] + [
+        [l for l in labels_present if l in by_label]
+    ]
+    gaps_alt = min(_internal_gaps([by_label[l] for l in o]) for o in alt_orders)
+
     return {
         "coluna_data": chosen.coluna,
         "metrica": primary.coluna if primary else "registros",
         "metrica_comparativa": comparative.coluna if comparative else None,
         "operacao": op_label,
         "granularidade": "categorica_ordenada",
+        "ultimo_periodo_com_dado": valid_pairs[-1][0] if valid_pairs else None,
+        "periodo_anterior_com_dado": valid_pairs[-2][0] if len(valid_pairs) >= 2 else None,
+        "lacunas_internas": gaps_chosen,
+        "ordem_suspeita": bool(gaps_chosen > 0 and gaps_alt < gaps_chosen),
+        "razao_valor_comparativo": _ratio_to_comparative(period_items),
         "inicio": ordered_active_labels[0] if ordered_active_labels else None,
         "fim": ordered_active_labels[-1] if ordered_active_labels else None,
         "registros_sem_data": int((~valid_mask).sum()),
@@ -1958,6 +3481,24 @@ for alert in validation.alertas_validacao:
 for unit_warn in validation.avisos_unidades_mistas:
     st.info(unit_warn)
 
+# Escolha da ordem cronológica (fora do form para reagir na hora). Mostra a evidência objetiva:
+# quantos buracos cada ordem candidata deixa no meio da série de dados.
+order_choice: dict[str, str] = {}
+_ORDER_LABELS = {"ia": "Ordem sugerida pela IA", "alfanumerica": "Alfanumérica dos rótulos", "aparicao": "Ordem de aparição na planilha"}
+for _col, _cand in validation.ordens_candidatas.items():
+    _opts = list(_cand["candidatas"].keys())
+    order_choice[_col] = st.radio(
+        f"Ordem cronológica de `{_col}`",
+        options=_opts,
+        index=_opts.index(_cand["melhor"]),
+        format_func=lambda k, c=_cand: (
+            f"{_ORDER_LABELS[k]} - começa em {c['candidatas'][k][0]}, "
+            f"termina em {c['candidatas'][k][-1]} ({c['buracos'][k]} buraco(s) na série)"
+        ),
+        key=f"order_choice:{triage_sig}:{_col}",
+        horizontal=False,
+    )
+
 with st.form(key=f"confirm_form:{triage_sig}"):
     st.caption(
         "Os cálculos e gráficos só são executados após você revisar a tabela abaixo e clicar em **Confirmar Esquema e Calcular**."
@@ -1984,6 +3525,7 @@ with st.form(key=f"confirm_form:{triage_sig}"):
                 "agregacao": _describe_aggregation_rule(tipo_val, papel_val),
                 "formato_numero": c_obj.formato_numero if c_obj else "neutro",
                 "formato_data": c_obj.formato_data if c_obj else "neutro",
+                "zero_ausente": bool(c_obj.zero_e_ausente) if c_obj else False,
                 "justificativa": c_obj.justificativa if c_obj else "Revise manualmente.",
             }
         )
@@ -2003,6 +3545,7 @@ with st.form(key=f"confirm_form:{triage_sig}"):
             "agregacao": st.column_config.TextColumn("Regra de Cálculo"),
             "formato_numero": st.column_config.SelectboxColumn("Formato Número", options=FORMATO_NUM_OPTIONS, required=True),
             "formato_data": st.column_config.SelectboxColumn("Formato Data", options=FORMATO_DATA_OPTIONS, required=True),
+            "zero_ausente": st.column_config.CheckboxColumn("Zero = ausente", help="Marque se zero exato significa 'dado não lançado' (e não zero real). Só vale para colunas numéricas."),
             "justificativa": st.column_config.TextColumn("Observação"),
         },
     )
@@ -2027,6 +3570,7 @@ with st.form(key=f"confirm_form:{triage_sig}"):
                 papel=papel_r,
                 formato_numero=str(row["formato_numero"]) if tipo_r == "numerico" else "neutro",
                 formato_data=str(row["formato_data"]) if tipo_r == "data" else "neutro",
+                zero_e_ausente=bool(row["zero_ausente"]) if tipo_r == "numerico" else False,
                 confianca="alta",
                 justificativa=str(row["justificativa"]),
                 ordem_periodos=orig_c.ordem_periodos if orig_c else [],
@@ -2085,12 +3629,19 @@ with st.form(key=f"confirm_form:{triage_sig}"):
                     "Ajuste a numeração se necessário e marque **Agregado (YTD/Total)** nos rótulos que não devem entrar na linha de evolução."
                 )
                 order_map = {p.rotulo: p for p in c_item.ordem_periodos}
+                _mode = order_choice.get(c_item.coluna)
+                _cand = validation.ordens_candidatas.get(c_item.coluna)
+                _rank = (
+                    {l: i for i, l in enumerate(_cand["candidatas"][_mode], start=1)}
+                    if _cand and _mode
+                    else {}
+                )
                 p_rows = []
                 for idx_p, lbl in enumerate(unique_vals, start=1):
                     existing_p = order_map.get(lbl)
                     p_rows.append(
                         {
-                            "ordem": existing_p.ordem if existing_p else idx_p,
+                            "ordem": _rank.get(lbl, (len(_rank) + idx_p) if _rank else (existing_p.ordem if existing_p else idx_p)),
                             "rotulo": lbl,
                             "eh_agregado": existing_p.eh_agregado if existing_p else False,
                         }
@@ -2106,7 +3657,7 @@ with st.form(key=f"confirm_form:{triage_sig}"):
                         "rotulo": st.column_config.TextColumn("Rótulo na Planilha"),
                         "eh_agregado": st.column_config.CheckboxColumn("Agregado (YTD/Total)"),
                     },
-                    key=f"period_order:{triage_sig}:{c_item.coluna}",
+                    key=f"period_order:{triage_sig}:{c_item.coluna}:{order_choice.get(c_item.coluna, '')}",
                 )
             else:
                 st.info(
@@ -2912,6 +4463,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+from matplotlib.ticker import FuncFormatter
 from dotenv import load_dotenv
 from fpdf import FPDF
 from openai import APIConnectionError, APIError, AuthenticationError, OpenAI, RateLimitError
@@ -2966,11 +4518,17 @@ Regras estritas:
 1. ZERO texto corrido longo: escreva apenas bullets curtos, diretos e orientados à decisão.
 2. ZERO dicas estruturais de planilha: NUNCA comente sobre nulos, formatação de células, cabeçalhos, linhas duplicadas ou qualidade da extração. Fale exclusivamente sobre o comportamento dos dados de negócio.
 3. Fidelidade numérica absoluta: cite APENAS valores que existam literalmente no JSON recebido (não faça contas mentais extras nem some itens por conta própria; use `concentracao_top2_percentual` ou `concentracao_top3_percentual` se quiser citar concentração).
-4. Respeite o tipo de agregação: se `operacao` for 'media', refira-se sempre à média (nunca chame média de 'total')."""
+4. Respeite o tipo de agregação: se `operacao` for 'media', refira-se sempre à média (nunca chame média de 'total').
+5. Série temporal: "último período" é SEMPRE `ultimo_periodo_com_dado`, comparado a `periodo_anterior_com_dado`. Nunca contraponha o `valor_comparativo` de um período à variação de outro período.
+6. Se `ordem_suspeita` for true ou `lacunas_internas` > 0, NÃO conclua nada sobre tendência, pico ou vale temporal.
+7. Para relacionar valor e comparativo use somente `razao_valor_comparativo` (já calculada)."""
 
 
 def _collect_numbers_from_json(obj: Any, bucket: set[float]) -> None:
     if isinstance(obj, bool) or obj is None:
+        return
+    if isinstance(obj, str):  # anos/rótulos de período também são citáveis
+        bucket.update(_numbers_in_text(obj))
         return
     if isinstance(obj, (int, float)):
         bucket.add(round(float(obj), 4))
@@ -2985,23 +4543,41 @@ def _collect_numbers_from_json(obj: Any, bucket: set[float]) -> None:
             _collect_numbers_from_json(item, bucket)
 
 
+_NUM_IN_TEXT_RE = re.compile(r"(?<![\w/-])[-+]?\d+(?:[.,]\d+)?(?:\s?%)?(?![\w/-])")
+
+
+def _numbers_in_text(text: str) -> list[float]:
+    out: list[float] = []
+    for tok in _NUM_IN_TEXT_RE.findall(text):
+        try:
+            out.append(float(tok.replace("%", "").strip().replace(",", ".")))
+        except ValueError:
+            continue
+    return out
+
+
 def _audit_report_numbers(
     content: ExecutiveReportContent, report_payload: dict[str, Any]
 ) -> tuple[bool, list[float]]:
     allowed: set[float] = set()
     _collect_numbers_from_json(report_payload, allowed)
 
-    missing: list[float] = []
+    # Audita o texto ESCRITO (síntese + inferências), não só a lista autodeclarada pela IA.
+    to_check: list[float] = []
+    for bullet in content.sintese_bullets:
+        to_check.extend(_numbers_in_text(bullet))
     for item in content.inferencias:
-        for num in item.valores_citados:
-            val = float(num)
-            candidates = {round(val, 4), round(val, 2), round(val, 1), round(abs(val), 2)}
-            if not any(
-                any(abs(c - a) <= max(0.05, abs(a) * 0.005) for a in allowed)
-                for c in candidates
-            ):
-                if val not in missing:
-                    missing.append(val)
+        to_check.extend(_numbers_in_text(item.inferencia))
+        to_check.extend(float(n) for n in item.valores_citados)
+
+    missing: list[float] = []
+    for val in to_check:
+        candidates = {round(val, 4), round(val, 2), round(val, 1), round(abs(val), 2)}
+        if not any(
+            any(abs(c - a) <= max(0.05, abs(a) * 0.005) for a in allowed) for c in candidates
+        ):
+            if val not in missing:
+                missing.append(val)
 
     return len(missing) == 0, missing
 
@@ -3091,13 +4667,32 @@ def _fmt_short(val: float) -> str:
     return f"{val:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
 
 
+_SHORT_FMT = FuncFormatter(lambda v, _pos: _fmt_short(v))
+
+
+def _label_indices(vals: list[float]) -> set[int]:
+    """Rótulos de dados só nos pontos que importam: primeiro, último, máximo e mínimo."""
+    valid = [i for i, v in enumerate(vals) if not np.isnan(v)]
+    if not valid:
+        return set()
+    arr = np.array([vals[i] for i in valid])
+    return {valid[0], valid[-1], valid[int(arr.argmax())], valid[int(arr.argmin())]}
+
+
 def _truncate_label(text: Any, max_len: int = 20) -> str:
     s = str(text)
     return s if len(s) <= max_len else s[: max_len - 1] + "…"
 
 
-def build_report_charts(report: AnalysisReport) -> list[tuple[str, bytes]]:
-    """Renderiza até 3 figuras compostas em alta resolução (180 DPI) focadas nos dados."""
+def build_report_charts(report: AnalysisReport, max_charts: int = 3) -> list[tuple[str, bytes]]:
+    """Seleciona e renderiza gráficos do catálogo conforme o perfil dos dados (0 tokens)."""
+    from charts_catalog import select_and_render  # import tardio: evita ciclo
+
+    return select_and_render(report, max_charts=max_charts)
+
+
+def _build_legacy_charts(report: AnalysisReport) -> list[tuple[str, bytes]]:
+    """Gráficos base (série temporal, ranking, cruzamento/distribuição) usados pelo catálogo."""
     charts: list[tuple[str, bytes]] = []
     plt.rcParams.update(
         {
@@ -3118,7 +4713,7 @@ def build_report_charts(report: AnalysisReport) -> list[tuple[str, bytes]]:
     ts = report.indicadores.get("serie_temporal")
     if ts and ts.get("periodos"):
         periods_data = ts["periodos"]
-        labels = [_truncate_label(p["periodo"], 16) for p in periods_data]
+        labels = [_truncate_label(p["periodo"], 26) for p in periods_data]
         vals = [np.nan if p["valor"] is None else float(p["valor"]) for p in periods_data]
         comp_vals = (
             [
@@ -3159,8 +4754,9 @@ def build_report_charts(report: AnalysisReport) -> list[tuple[str, bytes]]:
         valid_mask = ~np.isnan(vals)
         if valid_mask.any():
             ax_top.fill_between(x, vals, alpha=0.10, color="#1E40AF", where=valid_mask)
+            keep = _label_indices(vals)
             for xi, yi in zip(x, vals):
-                if not np.isnan(yi):
+                if xi in keep and not np.isnan(yi):
                     ax_top.annotate(
                         _fmt_short(yi),
                         (xi, yi),
@@ -3183,15 +4779,19 @@ def build_report_charts(report: AnalysisReport) -> list[tuple[str, bytes]]:
             )
 
         ax_top.set_title(
-            f"Evolução Temporal — {ts['operacao'].capitalize()} de {ts['metrica']} ({ts['coluna_data']})",
+            f"Evolução Temporal — {ts['operacao'].capitalize()} de {ts['metrica']}",
             loc="left",
             color="#0F172A",
-            pad=10,
+            pad=22,
         )
         ax_top.grid(axis="y", linestyle=":", alpha=0.55)
         ax_top.spines["top"].set_visible(False)
         ax_top.spines["right"].set_visible(False)
-        ax_top.legend(frameon=False, fontsize=8, loc="upper left")
+        ax_top.yaxis.set_major_formatter(_SHORT_FMT)
+        ax_top.margins(y=0.14)
+        ax_top.legend(  # fora da área de dados: nunca sobre pontos/rótulos
+            frameon=False, fontsize=8, loc="lower left", bbox_to_anchor=(0.0, 1.0), ncol=2, borderaxespad=0.1
+        )
 
         if ax_bot is not None:
             bar_colors = [
@@ -3209,9 +4809,9 @@ def build_report_charts(report: AnalysisReport) -> list[tuple[str, bytes]]:
         else:
             target_ax = ax_top
 
-        step = max(1, len(labels) // 12)
+        step = max(1, -(-len(labels) // 12))
         target_ax.set_xticks(x[::step])
-        target_ax.set_xticklabels(labels[::step], rotation=25, ha="right")
+        target_ax.set_xticklabels(labels[::step], rotation=35, ha="right")
 
         fig.tight_layout()
         buf = io.BytesIO()
@@ -3263,6 +4863,7 @@ def build_report_charts(report: AnalysisReport) -> list[tuple[str, bytes]]:
             ax.grid(axis="x", linestyle=":", alpha=0.5)
             ax.spines["top"].set_visible(False)
             ax.spines["right"].set_visible(False)
+            ax.xaxis.set_major_formatter(_SHORT_FMT)
 
         fig.tight_layout()
         buf = io.BytesIO()
@@ -3282,7 +4883,7 @@ def build_report_charts(report: AnalysisReport) -> list[tuple[str, bytes]]:
         col_labels = [_truncate_label(c, 16) for c in cross["colunas"]]
 
         fig, ax = plt.subplots(figsize=(8.4, 3.1), dpi=180)
-        im = ax.imshow(mat, cmap="Blues", aspect="auto")
+        im = ax.imshow(mat, cmap="Blues", aspect="auto", vmin=min(0.0, float(mat.min())))
         ax.set_xticks(np.arange(len(col_labels)))
         ax.set_yticks(np.arange(len(row_labels)))
         ax.set_xticklabels(col_labels)
@@ -3304,12 +4905,12 @@ def build_report_charts(report: AnalysisReport) -> list[tuple[str, bytes]]:
                 )
 
         ax.set_title(
-            f"Composição Cruzada: {cross['dimensao_linhas']} × {cross['dimensao_colunas']} ({cross['operacao']} de {cross['metrica']})",
+            f"Composição Cruzada (Top {len(row_labels)} × Top {len(col_labels)}): {cross['dimensao_linhas']} × {cross['dimensao_colunas']} ({cross['operacao']} de {cross['metrica']})",
             loc="left",
             color="#0F172A",
             pad=10,
         )
-        fig.colorbar(im, ax=ax, fraction=0.025, pad=0.02)
+        fig.colorbar(im, ax=ax, fraction=0.025, pad=0.02).ax.yaxis.set_major_formatter(_SHORT_FMT)
         fig.tight_layout()
         buf = io.BytesIO()
         fig.savefig(buf, format="png", bbox_inches="tight")
@@ -3435,7 +5036,16 @@ def generate_executive_report_pdf(
                 kpi_cards.append((f"Total - {primary}", _fmt_short(float(m_entry["total"]))))
             elif m_entry:
                 kpi_cards.append((f"Media - {primary}", _fmt_short(float(m_entry["media"]))))
-        kpi_cards.append(("Registros Analisados", f"{summary.get('registros', 0):,}".replace(",", ".")))
+        n_total = int(summary.get("registros", 0))
+        n_metric = (
+            int(report.dataframe[primary].notna().sum())
+            if primary and primary in report.dataframe.columns
+            else n_total
+        )
+        reg_txt = f"{n_metric:,}".replace(",", ".")
+        if n_metric != n_total:
+            reg_txt += f" de {n_total:,}".replace(",", ".")
+        kpi_cards.append((f"Registros com {primary}" if primary else "Registros Analisados", reg_txt))
         if summary.get("periodo_inicio") is not None:
             p_ini, p_fim = summary["periodo_inicio"], summary["periodo_fim"]
             p_txt = (
@@ -3457,9 +5067,13 @@ def generate_executive_report_pdf(
                 pdf.set_text_color(71, 85, 105)
                 pdf.cell(card_w - 6, 4, _pdf_safe_text(k_lbl[:32]), ln=True)
                 pdf.set_xy(x_pos + 3, start_y + 7)
-                pdf.set_font("Helvetica", "B", 10.5)
                 pdf.set_text_color(15, 23, 42)
-                pdf.cell(card_w - 6, 6, _pdf_safe_text(k_val[:28]), ln=True)
+                fsize = 10.5
+                pdf.set_font("Helvetica", "B", fsize)
+                while fsize > 6.5 and pdf.get_string_width(_pdf_safe_text(k_val)) > card_w - 6:
+                    fsize -= 0.5  # encolhe a fonte em vez de cortar o texto
+                    pdf.set_font("Helvetica", "B", fsize)
+                pdf.cell(card_w - 6, 6, _pdf_safe_text(k_val), ln=True)
             pdf.set_y(start_y + 19)
 
     # Síntese Executiva (máximo 3 bullets curtos)
@@ -3472,6 +5086,21 @@ def generate_executive_report_pdf(
         pdf.set_x(16)
         pdf.multi_cell(178, 4.8, _pdf_safe_text(f"- {bullet}"))
     pdf.ln(2)
+
+    notes: list[str] = []
+    if report is not None:
+        ts_info = report.indicadores.get("serie_temporal") or {}
+        if ts_info.get("ordem_suspeita"):
+            notes.append("a ordem cronologica dos periodos pode estar errada (buracos no meio da serie)")
+        for conv in report.conversoes:
+            if conv.get("conversao") == "zeros_como_ausentes":
+                notes.append(f"zeros da coluna '{conv['coluna']}' tratados como ausentes por decisao do usuario")
+    if notes:
+        pdf.set_font("Helvetica", "I", 8)
+        pdf.set_text_color(146, 64, 14)
+        pdf.multi_cell(0, 4.2, _pdf_safe_text("Nota metodologica: " + "; ".join(notes) + "."))
+        pdf.set_text_color(30, 41, 59)
+        pdf.ln(1)
 
     # 3 Gráficos Compostos
     if report is not None:
@@ -3689,6 +5318,14 @@ class ColumnSchema(BaseModel):
             "Para as demais colunas, retorne lista vazia []."
         ),
     )
+    zero_e_ausente: bool = Field(
+        default=False,
+        description=(
+            "Apenas para tipo='numerico': True SOMENTE se a semântica da coluna indicar que o zero "
+            "exato significa 'dado não lançado/não aplicável' (e não um zero real). "
+            "Quantidades, vendas e saldos que podem ser zero de verdade são False. Na dúvida, False."
+        ),
+    )
     ordenacao_alta_cardinalidade: HighCardinalitySortMode = Field(
         default="natural",
         description="Regra de ordenação caso tipo='categorico' + papel='periodo' ultrapasse 60 rótulos.",
@@ -3712,6 +5349,7 @@ class SchemaValidationResult(BaseModel):
     alertas_validacao: list[str]
     colunas_incertas: list[str]
     avisos_unidades_mistas: list[str]
+    ordens_candidatas: dict[str, dict[str, Any]] = Field(default_factory=dict)
 
     @property
     def pronto_para_calculo(self) -> bool:
@@ -3739,6 +5377,7 @@ Regras estritas:
 3. Eixo temporal e ordenação semântica:
    - Datas reais de calendário são `tipo='data'`.
    - Períodos textuais ou fiscais (ex.: '25/26-01-MARÇO', 'Q1/26', 'Jan/26', '2025') são `tipo='categorico'` com `papel='periodo'`.
+   - A ORDEM DE APARIÇÃO DAS LINHAS NÃO É PROVA CRONOLÓGICA. Se os rótulos trouxerem numeração de sequência explícita (ou a coluna indicar ordenação/sequência), essa numeração prevalece sobre a ordem dos nomes de mês e sobre a ordem de aparição. Se houver dois critérios plausíveis, escolha o apoiado pela numeração e deixe `confianca='media'`.
    - Para TODA coluna `categorico` + `periodo` que possuir `valores_unicos_ordenacao`, preencha `ordem_periodos` dentro da própria coluna com TODOS os rótulos exatos em ordem cronológica (1..N) e marque `eh_agregado=True` em totalizadores/acumulados ('YTD', 'Ano', 'Total')."""
 
 
@@ -4254,6 +5893,90 @@ def _sync_categorical_period_order(
     return None
 
 
+def _natural_key(text: str) -> list[Any]:
+    """Ordenação alfanumérica neutra (números comparados como números). É só UM candidato."""
+    parts = re.split(r"(\d+)", str(text))
+    return [int(p) if p.isdigit() else p.lower() for p in parts]
+
+
+def _first_numeric_metric(table: pd.DataFrame, schema: SheetSchema, exclude: str) -> pd.Series | None:
+    names = [schema.metrica_principal] if schema.metrica_principal else []
+    names += [c.coluna for c in schema.colunas if c.tipo == "numerico"]
+    for name in names:
+        if name and name != exclude and name in table.columns:
+            nums = pd.to_numeric(table[name], errors="coerce")
+            if nums.notna().any():
+                return nums
+    return None
+
+
+def _gap_count(order: list[str], has_data: dict[str, bool]) -> int:
+    flags = [has_data.get(lbl, False) for lbl in order]
+    idx = [i for i, f in enumerate(flags) if f]
+    return 0 if len(idx) < 2 else sum(1 for f in flags[idx[0] : idx[-1] + 1] if not f)
+
+
+def _period_order_candidates(
+    table: pd.DataFrame, col_schema: ColumnSchema, schema: SheetSchema
+) -> dict[str, Any] | None:
+    """Gera ordens candidatas NEUTRAS (IA, alfanumérica, aparição) e mede quantos buracos cada uma
+    cria na série da métrica. Não decide nada: devolve evidência para o usuário confirmar."""
+    series = table[col_schema.coluna]
+    if isinstance(series, pd.DataFrame):
+        series = series.iloc[:, 0]
+    labels_all = series.astype(str).str.strip()
+    appearance = list(dict.fromkeys(l for l in labels_all if l and l.lower() != "nan"))
+    active_ai = [
+        it.rotulo
+        for it in sorted(col_schema.ordem_periodos, key=lambda i: i.ordem)
+        if not it.eh_agregado and it.rotulo in set(appearance)
+    ]
+    if len(active_ai) < 3:
+        return None
+    nums = _first_numeric_metric(table, schema, col_schema.coluna)
+    if nums is None:
+        return None
+    has_data = {str(k): bool(v) for k, v in (nums.fillna(0) != 0).groupby(labels_all).any().items()}
+    cands = {
+        "ia": active_ai,
+        "alfanumerica": sorted(active_ai, key=_natural_key),
+        "aparicao": [l for l in appearance if l in set(active_ai)],
+    }
+    gaps = {k: _gap_count(v, has_data) for k, v in cands.items()}
+    best = min(gaps, key=lambda k: gaps[k])
+    return {"candidatas": cands, "buracos": gaps, "melhor": best if gaps[best] < gaps["ia"] else "ia"}
+
+
+def _zero_block_alerts(table: pd.DataFrame, schema: SheetSchema) -> list[str]:
+    """Colunas numéricas com períodos INTEIROS de zeros exatos enquanto têm valores em outros
+    períodos: sinal genérico de 'dado não lançado'. Só avisa; quem decide é a IA/usuário."""
+    period_cols = [c.coluna for c in schema.colunas if c.tipo == "categorico" and c.papel == "periodo"]
+    if schema.coluna_data_principal in period_cols:
+        period_cols = [schema.coluna_data_principal]
+    if not period_cols or period_cols[0] not in table.columns:
+        return []
+    labels = table[period_cols[0]]
+    if isinstance(labels, pd.DataFrame):
+        labels = labels.iloc[:, 0]
+    labels = labels.astype(str).str.strip()
+    alerts = []
+    for c in schema.colunas:
+        if c.tipo != "numerico" or c.zero_e_ausente or c.coluna not in table.columns:
+            continue
+        nums = pd.to_numeric(table[c.coluna], errors="coerce")
+        if nums.notna().sum() == 0 or not (nums.fillna(0) != 0).any():
+            continue
+        per = nums.groupby(labels).agg(lambda s: bool(s.notna().any() and (s.fillna(0) == 0).all()))
+        zeros = [str(k) for k, v in per.items() if v]
+        if zeros:
+            alerts.append(
+                f"Coluna '{c.coluna}': {len(zeros)} período(s) com 100% de zeros exatos "
+                f"(ex.: {', '.join(zeros[:2])}) enquanto há valores em outros. Se zero aqui significa "
+                "'sem dado' e não zero real, marque 'Zero = ausente' na tabela."
+            )
+    return alerts
+
+
 def validate_schema_against_data(
     table: pd.DataFrame,
     schema: SheetSchema,
@@ -4262,6 +5985,7 @@ def validate_schema_against_data(
     validated = schema.model_copy(deep=True)
     alerts: list[str] = []
     mixed_units: list[str] = []
+    order_candidates: dict[str, dict[str, Any]] = {}
 
     for col_schema in validated.colunas:
         if col_schema.coluna not in table.columns:
@@ -4296,11 +6020,22 @@ def validate_schema_against_data(
             msg = _sync_categorical_period_order(table, col_schema)
             if msg:
                 alerts.append(msg)
+            cand = _period_order_candidates(table, col_schema, validated)
+            if cand:
+                order_candidates[col_schema.coluna] = cand
+                if cand["melhor"] != "ia":
+                    col_schema.confianca = "incerta"
+                    alerts.append(
+                        f"Coluna '{col_schema.coluna}': a ordem da IA deixa {cand['buracos']['ia']} buraco(s) "
+                        f"no meio da série de dados; a ordem '{cand['melhor']}' deixa "
+                        f"{cand['buracos'][cand['melhor']]}. Escolha a ordem correta antes de calcular."
+                    )
 
         unit_warning = _detect_mixed_units(series, col_schema.coluna)
         if unit_warning:
             mixed_units.append(unit_warning)
 
+    alerts.extend(_zero_block_alerts(table, validated))
     uncertain = [
         c.coluna
         for c in validated.colunas
@@ -4312,6 +6047,7 @@ def validate_schema_against_data(
         alertas_validacao=alerts,
         colunas_incertas=uncertain,
         avisos_unidades_mistas=mixed_units,
+        ordens_candidatas=order_candidates,
     )
 
 

@@ -24,6 +24,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+from matplotlib.ticker import FuncFormatter
 from dotenv import load_dotenv
 from fpdf import FPDF
 from openai import APIConnectionError, APIError, AuthenticationError, OpenAI, RateLimitError
@@ -78,11 +79,17 @@ Regras estritas:
 1. ZERO texto corrido longo: escreva apenas bullets curtos, diretos e orientados à decisão.
 2. ZERO dicas estruturais de planilha: NUNCA comente sobre nulos, formatação de células, cabeçalhos, linhas duplicadas ou qualidade da extração. Fale exclusivamente sobre o comportamento dos dados de negócio.
 3. Fidelidade numérica absoluta: cite APENAS valores que existam literalmente no JSON recebido (não faça contas mentais extras nem some itens por conta própria; use `concentracao_top2_percentual` ou `concentracao_top3_percentual` se quiser citar concentração).
-4. Respeite o tipo de agregação: se `operacao` for 'media', refira-se sempre à média (nunca chame média de 'total')."""
+4. Respeite o tipo de agregação: se `operacao` for 'media', refira-se sempre à média (nunca chame média de 'total').
+5. Série temporal: "último período" é SEMPRE `ultimo_periodo_com_dado`, comparado a `periodo_anterior_com_dado`. Nunca contraponha o `valor_comparativo` de um período à variação de outro período.
+6. Se `ordem_suspeita` for true ou `lacunas_internas` > 0, NÃO conclua nada sobre tendência, pico ou vale temporal.
+7. Para relacionar valor e comparativo use somente `razao_valor_comparativo` (já calculada)."""
 
 
 def _collect_numbers_from_json(obj: Any, bucket: set[float]) -> None:
     if isinstance(obj, bool) or obj is None:
+        return
+    if isinstance(obj, str):  # anos/rótulos de período também são citáveis
+        bucket.update(_numbers_in_text(obj))
         return
     if isinstance(obj, (int, float)):
         bucket.add(round(float(obj), 4))
@@ -97,23 +104,41 @@ def _collect_numbers_from_json(obj: Any, bucket: set[float]) -> None:
             _collect_numbers_from_json(item, bucket)
 
 
+_NUM_IN_TEXT_RE = re.compile(r"(?<![\w/-])[-+]?\d+(?:[.,]\d+)?(?:\s?%)?(?![\w/-])")
+
+
+def _numbers_in_text(text: str) -> list[float]:
+    out: list[float] = []
+    for tok in _NUM_IN_TEXT_RE.findall(text):
+        try:
+            out.append(float(tok.replace("%", "").strip().replace(",", ".")))
+        except ValueError:
+            continue
+    return out
+
+
 def _audit_report_numbers(
     content: ExecutiveReportContent, report_payload: dict[str, Any]
 ) -> tuple[bool, list[float]]:
     allowed: set[float] = set()
     _collect_numbers_from_json(report_payload, allowed)
 
-    missing: list[float] = []
+    # Audita o texto ESCRITO (síntese + inferências), não só a lista autodeclarada pela IA.
+    to_check: list[float] = []
+    for bullet in content.sintese_bullets:
+        to_check.extend(_numbers_in_text(bullet))
     for item in content.inferencias:
-        for num in item.valores_citados:
-            val = float(num)
-            candidates = {round(val, 4), round(val, 2), round(val, 1), round(abs(val), 2)}
-            if not any(
-                any(abs(c - a) <= max(0.05, abs(a) * 0.005) for a in allowed)
-                for c in candidates
-            ):
-                if val not in missing:
-                    missing.append(val)
+        to_check.extend(_numbers_in_text(item.inferencia))
+        to_check.extend(float(n) for n in item.valores_citados)
+
+    missing: list[float] = []
+    for val in to_check:
+        candidates = {round(val, 4), round(val, 2), round(val, 1), round(abs(val), 2)}
+        if not any(
+            any(abs(c - a) <= max(0.05, abs(a) * 0.005) for a in allowed) for c in candidates
+        ):
+            if val not in missing:
+                missing.append(val)
 
     return len(missing) == 0, missing
 
@@ -203,13 +228,32 @@ def _fmt_short(val: float) -> str:
     return f"{val:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
 
 
+_SHORT_FMT = FuncFormatter(lambda v, _pos: _fmt_short(v))
+
+
+def _label_indices(vals: list[float]) -> set[int]:
+    """Rótulos de dados só nos pontos que importam: primeiro, último, máximo e mínimo."""
+    valid = [i for i, v in enumerate(vals) if not np.isnan(v)]
+    if not valid:
+        return set()
+    arr = np.array([vals[i] for i in valid])
+    return {valid[0], valid[-1], valid[int(arr.argmax())], valid[int(arr.argmin())]}
+
+
 def _truncate_label(text: Any, max_len: int = 20) -> str:
     s = str(text)
     return s if len(s) <= max_len else s[: max_len - 1] + "…"
 
 
-def build_report_charts(report: AnalysisReport) -> list[tuple[str, bytes]]:
-    """Renderiza até 3 figuras compostas em alta resolução (180 DPI) focadas nos dados."""
+def build_report_charts(report: AnalysisReport, max_charts: int = 3) -> list[tuple[str, bytes]]:
+    """Seleciona e renderiza gráficos do catálogo conforme o perfil dos dados (0 tokens)."""
+    from charts_catalog import select_and_render  # import tardio: evita ciclo
+
+    return select_and_render(report, max_charts=max_charts)
+
+
+def _build_legacy_charts(report: AnalysisReport) -> list[tuple[str, bytes]]:
+    """Gráficos base (série temporal, ranking, cruzamento/distribuição) usados pelo catálogo."""
     charts: list[tuple[str, bytes]] = []
     plt.rcParams.update(
         {
@@ -230,7 +274,7 @@ def build_report_charts(report: AnalysisReport) -> list[tuple[str, bytes]]:
     ts = report.indicadores.get("serie_temporal")
     if ts and ts.get("periodos"):
         periods_data = ts["periodos"]
-        labels = [_truncate_label(p["periodo"], 16) for p in periods_data]
+        labels = [_truncate_label(p["periodo"], 26) for p in periods_data]
         vals = [np.nan if p["valor"] is None else float(p["valor"]) for p in periods_data]
         comp_vals = (
             [
@@ -271,8 +315,9 @@ def build_report_charts(report: AnalysisReport) -> list[tuple[str, bytes]]:
         valid_mask = ~np.isnan(vals)
         if valid_mask.any():
             ax_top.fill_between(x, vals, alpha=0.10, color="#1E40AF", where=valid_mask)
+            keep = _label_indices(vals)
             for xi, yi in zip(x, vals):
-                if not np.isnan(yi):
+                if xi in keep and not np.isnan(yi):
                     ax_top.annotate(
                         _fmt_short(yi),
                         (xi, yi),
@@ -295,15 +340,19 @@ def build_report_charts(report: AnalysisReport) -> list[tuple[str, bytes]]:
             )
 
         ax_top.set_title(
-            f"Evolução Temporal — {ts['operacao'].capitalize()} de {ts['metrica']} ({ts['coluna_data']})",
+            f"Evolução Temporal — {ts['operacao'].capitalize()} de {ts['metrica']}",
             loc="left",
             color="#0F172A",
-            pad=10,
+            pad=22,
         )
         ax_top.grid(axis="y", linestyle=":", alpha=0.55)
         ax_top.spines["top"].set_visible(False)
         ax_top.spines["right"].set_visible(False)
-        ax_top.legend(frameon=False, fontsize=8, loc="upper left")
+        ax_top.yaxis.set_major_formatter(_SHORT_FMT)
+        ax_top.margins(y=0.14)
+        ax_top.legend(  # fora da área de dados: nunca sobre pontos/rótulos
+            frameon=False, fontsize=8, loc="lower left", bbox_to_anchor=(0.0, 1.0), ncol=2, borderaxespad=0.1
+        )
 
         if ax_bot is not None:
             bar_colors = [
@@ -321,9 +370,9 @@ def build_report_charts(report: AnalysisReport) -> list[tuple[str, bytes]]:
         else:
             target_ax = ax_top
 
-        step = max(1, len(labels) // 12)
+        step = max(1, -(-len(labels) // 12))
         target_ax.set_xticks(x[::step])
-        target_ax.set_xticklabels(labels[::step], rotation=25, ha="right")
+        target_ax.set_xticklabels(labels[::step], rotation=35, ha="right")
 
         fig.tight_layout()
         buf = io.BytesIO()
@@ -375,6 +424,7 @@ def build_report_charts(report: AnalysisReport) -> list[tuple[str, bytes]]:
             ax.grid(axis="x", linestyle=":", alpha=0.5)
             ax.spines["top"].set_visible(False)
             ax.spines["right"].set_visible(False)
+            ax.xaxis.set_major_formatter(_SHORT_FMT)
 
         fig.tight_layout()
         buf = io.BytesIO()
@@ -394,7 +444,7 @@ def build_report_charts(report: AnalysisReport) -> list[tuple[str, bytes]]:
         col_labels = [_truncate_label(c, 16) for c in cross["colunas"]]
 
         fig, ax = plt.subplots(figsize=(8.4, 3.1), dpi=180)
-        im = ax.imshow(mat, cmap="Blues", aspect="auto")
+        im = ax.imshow(mat, cmap="Blues", aspect="auto", vmin=min(0.0, float(mat.min())))
         ax.set_xticks(np.arange(len(col_labels)))
         ax.set_yticks(np.arange(len(row_labels)))
         ax.set_xticklabels(col_labels)
@@ -416,12 +466,12 @@ def build_report_charts(report: AnalysisReport) -> list[tuple[str, bytes]]:
                 )
 
         ax.set_title(
-            f"Composição Cruzada: {cross['dimensao_linhas']} × {cross['dimensao_colunas']} ({cross['operacao']} de {cross['metrica']})",
+            f"Composição Cruzada (Top {len(row_labels)} × Top {len(col_labels)}): {cross['dimensao_linhas']} × {cross['dimensao_colunas']} ({cross['operacao']} de {cross['metrica']})",
             loc="left",
             color="#0F172A",
             pad=10,
         )
-        fig.colorbar(im, ax=ax, fraction=0.025, pad=0.02)
+        fig.colorbar(im, ax=ax, fraction=0.025, pad=0.02).ax.yaxis.set_major_formatter(_SHORT_FMT)
         fig.tight_layout()
         buf = io.BytesIO()
         fig.savefig(buf, format="png", bbox_inches="tight")
@@ -547,7 +597,16 @@ def generate_executive_report_pdf(
                 kpi_cards.append((f"Total - {primary}", _fmt_short(float(m_entry["total"]))))
             elif m_entry:
                 kpi_cards.append((f"Media - {primary}", _fmt_short(float(m_entry["media"]))))
-        kpi_cards.append(("Registros Analisados", f"{summary.get('registros', 0):,}".replace(",", ".")))
+        n_total = int(summary.get("registros", 0))
+        n_metric = (
+            int(report.dataframe[primary].notna().sum())
+            if primary and primary in report.dataframe.columns
+            else n_total
+        )
+        reg_txt = f"{n_metric:,}".replace(",", ".")
+        if n_metric != n_total:
+            reg_txt += f" de {n_total:,}".replace(",", ".")
+        kpi_cards.append((f"Registros com {primary}" if primary else "Registros Analisados", reg_txt))
         if summary.get("periodo_inicio") is not None:
             p_ini, p_fim = summary["periodo_inicio"], summary["periodo_fim"]
             p_txt = (
@@ -569,9 +628,13 @@ def generate_executive_report_pdf(
                 pdf.set_text_color(71, 85, 105)
                 pdf.cell(card_w - 6, 4, _pdf_safe_text(k_lbl[:32]), ln=True)
                 pdf.set_xy(x_pos + 3, start_y + 7)
-                pdf.set_font("Helvetica", "B", 10.5)
                 pdf.set_text_color(15, 23, 42)
-                pdf.cell(card_w - 6, 6, _pdf_safe_text(k_val[:28]), ln=True)
+                fsize = 10.5
+                pdf.set_font("Helvetica", "B", fsize)
+                while fsize > 6.5 and pdf.get_string_width(_pdf_safe_text(k_val)) > card_w - 6:
+                    fsize -= 0.5  # encolhe a fonte em vez de cortar o texto
+                    pdf.set_font("Helvetica", "B", fsize)
+                pdf.cell(card_w - 6, 6, _pdf_safe_text(k_val), ln=True)
             pdf.set_y(start_y + 19)
 
     # Síntese Executiva (máximo 3 bullets curtos)
@@ -584,6 +647,21 @@ def generate_executive_report_pdf(
         pdf.set_x(16)
         pdf.multi_cell(178, 4.8, _pdf_safe_text(f"- {bullet}"))
     pdf.ln(2)
+
+    notes: list[str] = []
+    if report is not None:
+        ts_info = report.indicadores.get("serie_temporal") or {}
+        if ts_info.get("ordem_suspeita"):
+            notes.append("a ordem cronologica dos periodos pode estar errada (buracos no meio da serie)")
+        for conv in report.conversoes:
+            if conv.get("conversao") == "zeros_como_ausentes":
+                notes.append(f"zeros da coluna '{conv['coluna']}' tratados como ausentes por decisao do usuario")
+    if notes:
+        pdf.set_font("Helvetica", "I", 8)
+        pdf.set_text_color(146, 64, 14)
+        pdf.multi_cell(0, 4.2, _pdf_safe_text("Nota metodologica: " + "; ".join(notes) + "."))
+        pdf.set_text_color(30, 41, 59)
+        pdf.ln(1)
 
     # 3 Gráficos Compostos
     if report is not None:

@@ -124,6 +124,14 @@ class ColumnSchema(BaseModel):
             "Para as demais colunas, retorne lista vazia []."
         ),
     )
+    zero_e_ausente: bool = Field(
+        default=False,
+        description=(
+            "Apenas para tipo='numerico': True SOMENTE se a semântica da coluna indicar que o zero "
+            "exato significa 'dado não lançado/não aplicável' (e não um zero real). "
+            "Quantidades, vendas e saldos que podem ser zero de verdade são False. Na dúvida, False."
+        ),
+    )
     ordenacao_alta_cardinalidade: HighCardinalitySortMode = Field(
         default="natural",
         description="Regra de ordenação caso tipo='categorico' + papel='periodo' ultrapasse 60 rótulos.",
@@ -147,6 +155,7 @@ class SchemaValidationResult(BaseModel):
     alertas_validacao: list[str]
     colunas_incertas: list[str]
     avisos_unidades_mistas: list[str]
+    ordens_candidatas: dict[str, dict[str, Any]] = Field(default_factory=dict)
 
     @property
     def pronto_para_calculo(self) -> bool:
@@ -174,6 +183,7 @@ Regras estritas:
 3. Eixo temporal e ordenação semântica:
    - Datas reais de calendário são `tipo='data'`.
    - Períodos textuais ou fiscais (ex.: '25/26-01-MARÇO', 'Q1/26', 'Jan/26', '2025') são `tipo='categorico'` com `papel='periodo'`.
+   - A ORDEM DE APARIÇÃO DAS LINHAS NÃO É PROVA CRONOLÓGICA. Se os rótulos trouxerem numeração de sequência explícita (ou a coluna indicar ordenação/sequência), essa numeração prevalece sobre a ordem dos nomes de mês e sobre a ordem de aparição. Se houver dois critérios plausíveis, escolha o apoiado pela numeração e deixe `confianca='media'`.
    - Para TODA coluna `categorico` + `periodo` que possuir `valores_unicos_ordenacao`, preencha `ordem_periodos` dentro da própria coluna com TODOS os rótulos exatos em ordem cronológica (1..N) e marque `eh_agregado=True` em totalizadores/acumulados ('YTD', 'Ano', 'Total')."""
 
 
@@ -689,6 +699,90 @@ def _sync_categorical_period_order(
     return None
 
 
+def _natural_key(text: str) -> list[Any]:
+    """Ordenação alfanumérica neutra (números comparados como números). É só UM candidato."""
+    parts = re.split(r"(\d+)", str(text))
+    return [int(p) if p.isdigit() else p.lower() for p in parts]
+
+
+def _first_numeric_metric(table: pd.DataFrame, schema: SheetSchema, exclude: str) -> pd.Series | None:
+    names = [schema.metrica_principal] if schema.metrica_principal else []
+    names += [c.coluna for c in schema.colunas if c.tipo == "numerico"]
+    for name in names:
+        if name and name != exclude and name in table.columns:
+            nums = pd.to_numeric(table[name], errors="coerce")
+            if nums.notna().any():
+                return nums
+    return None
+
+
+def _gap_count(order: list[str], has_data: dict[str, bool]) -> int:
+    flags = [has_data.get(lbl, False) for lbl in order]
+    idx = [i for i, f in enumerate(flags) if f]
+    return 0 if len(idx) < 2 else sum(1 for f in flags[idx[0] : idx[-1] + 1] if not f)
+
+
+def _period_order_candidates(
+    table: pd.DataFrame, col_schema: ColumnSchema, schema: SheetSchema
+) -> dict[str, Any] | None:
+    """Gera ordens candidatas NEUTRAS (IA, alfanumérica, aparição) e mede quantos buracos cada uma
+    cria na série da métrica. Não decide nada: devolve evidência para o usuário confirmar."""
+    series = table[col_schema.coluna]
+    if isinstance(series, pd.DataFrame):
+        series = series.iloc[:, 0]
+    labels_all = series.astype(str).str.strip()
+    appearance = list(dict.fromkeys(l for l in labels_all if l and l.lower() != "nan"))
+    active_ai = [
+        it.rotulo
+        for it in sorted(col_schema.ordem_periodos, key=lambda i: i.ordem)
+        if not it.eh_agregado and it.rotulo in set(appearance)
+    ]
+    if len(active_ai) < 3:
+        return None
+    nums = _first_numeric_metric(table, schema, col_schema.coluna)
+    if nums is None:
+        return None
+    has_data = {str(k): bool(v) for k, v in (nums.fillna(0) != 0).groupby(labels_all).any().items()}
+    cands = {
+        "ia": active_ai,
+        "alfanumerica": sorted(active_ai, key=_natural_key),
+        "aparicao": [l for l in appearance if l in set(active_ai)],
+    }
+    gaps = {k: _gap_count(v, has_data) for k, v in cands.items()}
+    best = min(gaps, key=lambda k: gaps[k])
+    return {"candidatas": cands, "buracos": gaps, "melhor": best if gaps[best] < gaps["ia"] else "ia"}
+
+
+def _zero_block_alerts(table: pd.DataFrame, schema: SheetSchema) -> list[str]:
+    """Colunas numéricas com períodos INTEIROS de zeros exatos enquanto têm valores em outros
+    períodos: sinal genérico de 'dado não lançado'. Só avisa; quem decide é a IA/usuário."""
+    period_cols = [c.coluna for c in schema.colunas if c.tipo == "categorico" and c.papel == "periodo"]
+    if schema.coluna_data_principal in period_cols:
+        period_cols = [schema.coluna_data_principal]
+    if not period_cols or period_cols[0] not in table.columns:
+        return []
+    labels = table[period_cols[0]]
+    if isinstance(labels, pd.DataFrame):
+        labels = labels.iloc[:, 0]
+    labels = labels.astype(str).str.strip()
+    alerts = []
+    for c in schema.colunas:
+        if c.tipo != "numerico" or c.zero_e_ausente or c.coluna not in table.columns:
+            continue
+        nums = pd.to_numeric(table[c.coluna], errors="coerce")
+        if nums.notna().sum() == 0 or not (nums.fillna(0) != 0).any():
+            continue
+        per = nums.groupby(labels).agg(lambda s: bool(s.notna().any() and (s.fillna(0) == 0).all()))
+        zeros = [str(k) for k, v in per.items() if v]
+        if zeros:
+            alerts.append(
+                f"Coluna '{c.coluna}': {len(zeros)} período(s) com 100% de zeros exatos "
+                f"(ex.: {', '.join(zeros[:2])}) enquanto há valores em outros. Se zero aqui significa "
+                "'sem dado' e não zero real, marque 'Zero = ausente' na tabela."
+            )
+    return alerts
+
+
 def validate_schema_against_data(
     table: pd.DataFrame,
     schema: SheetSchema,
@@ -697,6 +791,7 @@ def validate_schema_against_data(
     validated = schema.model_copy(deep=True)
     alerts: list[str] = []
     mixed_units: list[str] = []
+    order_candidates: dict[str, dict[str, Any]] = {}
 
     for col_schema in validated.colunas:
         if col_schema.coluna not in table.columns:
@@ -731,11 +826,22 @@ def validate_schema_against_data(
             msg = _sync_categorical_period_order(table, col_schema)
             if msg:
                 alerts.append(msg)
+            cand = _period_order_candidates(table, col_schema, validated)
+            if cand:
+                order_candidates[col_schema.coluna] = cand
+                if cand["melhor"] != "ia":
+                    col_schema.confianca = "incerta"
+                    alerts.append(
+                        f"Coluna '{col_schema.coluna}': a ordem da IA deixa {cand['buracos']['ia']} buraco(s) "
+                        f"no meio da série de dados; a ordem '{cand['melhor']}' deixa "
+                        f"{cand['buracos'][cand['melhor']]}. Escolha a ordem correta antes de calcular."
+                    )
 
         unit_warning = _detect_mixed_units(series, col_schema.coluna)
         if unit_warning:
             mixed_units.append(unit_warning)
 
+    alerts.extend(_zero_block_alerts(table, validated))
     uncertain = [
         c.coluna
         for c in validated.colunas
@@ -747,6 +853,7 @@ def validate_schema_against_data(
         alertas_validacao=alerts,
         colunas_incertas=uncertain,
         avisos_unidades_mistas=mixed_units,
+        ordens_candidatas=order_candidates,
     )
 
 

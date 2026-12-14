@@ -373,6 +373,24 @@ for alert in validation.alertas_validacao:
 for unit_warn in validation.avisos_unidades_mistas:
     st.info(unit_warn)
 
+# Escolha da ordem cronológica (fora do form para reagir na hora). Mostra a evidência objetiva:
+# quantos buracos cada ordem candidata deixa no meio da série de dados.
+order_choice: dict[str, str] = {}
+_ORDER_LABELS = {"ia": "Ordem sugerida pela IA", "alfanumerica": "Alfanumérica dos rótulos", "aparicao": "Ordem de aparição na planilha"}
+for _col, _cand in validation.ordens_candidatas.items():
+    _opts = list(_cand["candidatas"].keys())
+    order_choice[_col] = st.radio(
+        f"Ordem cronológica de `{_col}`",
+        options=_opts,
+        index=_opts.index(_cand["melhor"]),
+        format_func=lambda k, c=_cand: (
+            f"{_ORDER_LABELS[k]} - começa em {c['candidatas'][k][0]}, "
+            f"termina em {c['candidatas'][k][-1]} ({c['buracos'][k]} buraco(s) na série)"
+        ),
+        key=f"order_choice:{triage_sig}:{_col}",
+        horizontal=False,
+    )
+
 with st.form(key=f"confirm_form:{triage_sig}"):
     st.caption(
         "Os cálculos e gráficos só são executados após você revisar a tabela abaixo e clicar em **Confirmar Esquema e Calcular**."
@@ -399,6 +417,7 @@ with st.form(key=f"confirm_form:{triage_sig}"):
                 "agregacao": _describe_aggregation_rule(tipo_val, papel_val),
                 "formato_numero": c_obj.formato_numero if c_obj else "neutro",
                 "formato_data": c_obj.formato_data if c_obj else "neutro",
+                "zero_ausente": bool(c_obj.zero_e_ausente) if c_obj else False,
                 "justificativa": c_obj.justificativa if c_obj else "Revise manualmente.",
             }
         )
@@ -418,6 +437,7 @@ with st.form(key=f"confirm_form:{triage_sig}"):
             "agregacao": st.column_config.TextColumn("Regra de Cálculo"),
             "formato_numero": st.column_config.SelectboxColumn("Formato Número", options=FORMATO_NUM_OPTIONS, required=True),
             "formato_data": st.column_config.SelectboxColumn("Formato Data", options=FORMATO_DATA_OPTIONS, required=True),
+            "zero_ausente": st.column_config.CheckboxColumn("Zero = ausente", help="Marque se zero exato significa 'dado não lançado' (e não zero real). Só vale para colunas numéricas."),
             "justificativa": st.column_config.TextColumn("Observação"),
         },
     )
@@ -442,6 +462,7 @@ with st.form(key=f"confirm_form:{triage_sig}"):
                 papel=papel_r,
                 formato_numero=str(row["formato_numero"]) if tipo_r == "numerico" else "neutro",
                 formato_data=str(row["formato_data"]) if tipo_r == "data" else "neutro",
+                zero_e_ausente=bool(row["zero_ausente"]) if tipo_r == "numerico" else False,
                 confianca="alta",
                 justificativa=str(row["justificativa"]),
                 ordem_periodos=orig_c.ordem_periodos if orig_c else [],
@@ -500,12 +521,19 @@ with st.form(key=f"confirm_form:{triage_sig}"):
                     "Ajuste a numeração se necessário e marque **Agregado (YTD/Total)** nos rótulos que não devem entrar na linha de evolução."
                 )
                 order_map = {p.rotulo: p for p in c_item.ordem_periodos}
+                _mode = order_choice.get(c_item.coluna)
+                _cand = validation.ordens_candidatas.get(c_item.coluna)
+                _rank = (
+                    {l: i for i, l in enumerate(_cand["candidatas"][_mode], start=1)}
+                    if _cand and _mode
+                    else {}
+                )
                 p_rows = []
                 for idx_p, lbl in enumerate(unique_vals, start=1):
                     existing_p = order_map.get(lbl)
                     p_rows.append(
                         {
-                            "ordem": existing_p.ordem if existing_p else idx_p,
+                            "ordem": _rank.get(lbl, (len(_rank) + idx_p) if _rank else (existing_p.ordem if existing_p else idx_p)),
                             "rotulo": lbl,
                             "eh_agregado": existing_p.eh_agregado if existing_p else False,
                         }
@@ -521,7 +549,7 @@ with st.form(key=f"confirm_form:{triage_sig}"):
                         "rotulo": st.column_config.TextColumn("Rótulo na Planilha"),
                         "eh_agregado": st.column_config.CheckboxColumn("Agregado (YTD/Total)"),
                     },
-                    key=f"period_order:{triage_sig}:{c_item.coluna}",
+                    key=f"period_order:{triage_sig}:{c_item.coluna}:{order_choice.get(c_item.coluna, '')}",
                 )
             else:
                 st.info(

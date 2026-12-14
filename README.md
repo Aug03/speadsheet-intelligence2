@@ -18,7 +18,7 @@ Aplicação local em Streamlit para análise de planilhas corporativas (`.xlsx`,
    - Nunca soma `percentual`, `preco` ou `metrica` (em KPIs, rankings ou séries temporais).
    - Isola todas as irregularidades estruturais da planilha (nulos, duplicatas, erros de fórmula, unidades mistas) exclusivamente na aba de diagnóstico do Dashboard.
 5. **Relatório Executivo Visual & Catálogo de Gráficos (`executive_report.py` + `charts_catalog.py`):**
-   - Gera um **bloco único de 4 a 6 descobertas principais no topo da Página 1** usando templates com placeholders (`{v1}`, `{v2}`) interpolados deterministicamente do JSON, com formatação pt-BR e auditoria de entidade (`entidade` × `caminho_json`).
+   - Gera um **bloco único de 4 a 6 descobertas principais no topo da Página 1** com auditoria numérica determinística contra os indicadores calculados em pt-BR.
    - Seleciona e renderiza automaticamente até **3 gráficos** (0 tokens) dentre 9 modelos disponíveis conforme o perfil estatístico dos dados (série temporal, realizados vs. comparativo, contribuição para variação, rankings, Pareto, composição temporal, matriz cruzada, dispersão e distribuição).
 
 ## Instalação e Execução

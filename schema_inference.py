@@ -26,13 +26,56 @@ from typing import Any, Literal
 import pandas as pd
 from dotenv import load_dotenv
 from openai import APIConnectionError, APIError, AuthenticationError, OpenAI, RateLimitError
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from data_processor import FORMULA_ERROR_PATTERN
 
 load_dotenv()
 
 MAX_CATEGORICAL_PERIOD_LABELS = 60
+
+MODEL_PRICING_PER_1M: dict[str, tuple[float, float, float]] = {
+    # (input, cached_input, output) em US$ por 1M tokens
+    "gpt-5.4-nano": (0.20, 0.020, 1.25),
+    "gpt-5.4-mini": (0.75, 0.075, 4.50),
+    "gpt-5.4": (2.50, 0.250, 15.00),
+}
+
+
+def extract_response_usage(response: Any, model: str) -> dict[str, Any]:
+    """Extrai contagem exata de tokens (entrada, cache, saída) e estima o custo em US$."""
+    usage = getattr(response, "usage", None)
+    raw_in = getattr(usage, "input_tokens", 0)
+    raw_out = getattr(usage, "output_tokens", 0)
+    in_tokens = int(raw_in) if isinstance(raw_in, (int, float)) else 0
+    out_tokens = int(raw_out) if isinstance(raw_out, (int, float)) else 0
+
+    in_details = getattr(usage, "input_tokens_details", None)
+    raw_cached = getattr(in_details, "cached_tokens", 0)
+    cached_tokens = int(raw_cached) if isinstance(raw_cached, (int, float)) else 0
+
+    out_details = getattr(usage, "output_tokens_details", None)
+    raw_reasoning = getattr(out_details, "reasoning_tokens", 0)
+    reasoning_tokens = int(raw_reasoning) if isinstance(raw_reasoning, (int, float)) else 0
+
+    in_price, cache_price, out_price = MODEL_PRICING_PER_1M.get(
+        model.strip(), MODEL_PRICING_PER_1M["gpt-5.4-mini"]
+    )
+    uncached_in = max(0, in_tokens - cached_tokens)
+    cost_usd = (
+        uncached_in * in_price
+        + cached_tokens * cache_price
+        + out_tokens * out_price
+    ) / 1_000_000
+
+    return {
+        "modelo": model.strip(),
+        "input_tokens": in_tokens,
+        "cached_tokens": cached_tokens,
+        "output_tokens": out_tokens,
+        "reasoning_tokens": reasoning_tokens,
+        "cost_usd": cost_usd,
+    }
 
 ColumnType = Literal[
     "numerico",
@@ -113,7 +156,8 @@ class ColumnSchema(BaseModel):
         description="Nível de certeza: 'alta', 'media', 'baixa' ou 'incerta'."
     )
     justificativa: str = Field(
-        description="Explicação objetiva (1 frase curta) do motivo da classificação."
+        default="",
+        description="Preencha (1 frase curta) APENAS se confianca != 'alta'; caso contrário retorne ''.",
     )
     ordem_periodos: list[PeriodOrderItem] = Field(
         default_factory=list,
@@ -345,9 +389,13 @@ def build_schema_sample(
             "percentual_nulos": null_pct,
             "distintos": distinct,
             "exemplos_aleatorios": examples,
-            "exemplos_fora_do_padrao": outliers,
         }
-        if 1 <= distinct <= MAX_CATEGORICAL_PERIOD_LABELS:
+        if outliers:
+            col_entry["exemplos_fora_do_padrao"] = outliers
+
+        has_alpha = any(any(ch.isalpha() for ch in s) for s in unique_strings)
+        is_small_pure_int = distinct <= 12 and all(s.isdigit() for s in unique_strings)
+        if 1 <= distinct <= MAX_CATEGORICAL_PERIOD_LABELS and (has_alpha or is_small_pure_int):
             col_entry["valores_unicos_ordenacao"] = unique_strings
 
         columns_sample.append(col_entry)
@@ -363,10 +411,11 @@ def _call_openai_schema(
     sample_payload: dict[str, Any],
     client: Any,
     model: str,
+    usage_sink: dict[str, Any] | None = None,
 ) -> SheetSchema:
     user_prompt = (
         "Analise a amostra desta tabela e retorne o esquema semântico completo:\n"
-        + json.dumps(sample_payload, ensure_ascii=False, indent=2)
+        + json.dumps(sample_payload, ensure_ascii=False, separators=(",", ":"))
     )
     try:
         response = client.responses.parse(
@@ -374,6 +423,9 @@ def _call_openai_schema(
             instructions=SYSTEM_PROMPT,
             input=user_prompt,
             text_format=SheetSchema,
+            reasoning={"effort": "none"},
+            max_output_tokens=4096,
+            prompt_cache_key="si2_schema_v1",
             store=False,
         )
     except AuthenticationError as exc:
@@ -390,6 +442,13 @@ def _call_openai_schema(
         ) from exc
     except APIError as exc:
         raise SchemaInferenceError(f"Erro na API da OpenAI: {exc}") from exc
+    except ValidationError as exc:
+        raise SchemaInferenceError(
+            "A resposta do modelo veio incompleta ou inválida ao montar o esquema. Tente novamente."
+        ) from exc
+
+    if usage_sink is not None:
+        usage_sink.update(extract_response_usage(response, model))
 
     parsed = getattr(response, "output_parsed", None)
     if parsed is None:
@@ -404,9 +463,14 @@ def infer_sheet_schema(
     client: Any | None = None,
     model: str | None = None,
     api_key: str | None = None,
+    usage_sink: dict[str, Any] | None = None,
 ) -> tuple[SheetSchema, dict[str, Any]]:
     """Executa a inferência semântica em 1 única chamada sobre a tabela triada."""
-    resolved_model = (model or os.getenv("OPENAI_MODEL", "gpt-5.4-mini")).strip()
+    resolved_model = (
+        model
+        or os.getenv("OPENAI_SCHEMA_MODEL")
+        or os.getenv("OPENAI_MODEL", "gpt-5.4-nano")
+    ).strip()
     if client is None:
         resolved_key = (api_key or os.getenv("OPENAI_API_KEY", "")).strip()
         if not resolved_key or resolved_key == "cole_sua_chave_localmente":
@@ -416,7 +480,9 @@ def infer_sheet_schema(
         client = OpenAI(api_key=resolved_key)
 
     sample = build_schema_sample(table)
-    schema = _call_openai_schema(sample, client=client, model=resolved_model)
+    schema = _call_openai_schema(
+        sample, client=client, model=resolved_model, usage_sink=usage_sink
+    )
 
     actual_cols = [str(c) for c in table.columns]
     inferred_by_name = {c.coluna: c for c in schema.colunas}
@@ -424,7 +490,10 @@ def infer_sheet_schema(
     aligned_columns: list[ColumnSchema] = []
     for idx, col_name in enumerate(actual_cols):
         if col_name in inferred_by_name:
-            aligned_columns.append(inferred_by_name[col_name])
+            item = inferred_by_name[col_name]
+            if not item.justificativa:
+                item = item.model_copy(update={"justificativa": "Classificado pela IA."})
+            aligned_columns.append(item)
         elif idx < len(schema.colunas):
             aligned_columns.append(
                 schema.colunas[idx].model_copy(update={"coluna": col_name})

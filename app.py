@@ -7,7 +7,7 @@ Fluxo rigoroso em 5 etapas:
 3. Portão Bloqueante de Confirmação (`st.form` + gatekeeper matemático: nenhum cálculo
    roda antes da confirmação explícita e resolução de ambiguidades).
 4. Motor Analítico + Dashboard em 3 Abas (irregularidades estruturais isoladas na Aba 2).
-5. Relatório Executivo Visual em PDF (3 gráficos compostos + bullets auditados).
+5. Relatório Executivo Visual em PDF (gráficos orientados aos dados + bullets com auditoria numérica).
 """
 from __future__ import annotations
 
@@ -129,14 +129,59 @@ with st.sidebar:
             help="Você também pode salvar no arquivo .env na raiz do projeto.",
         ).strip()
 
-    model_input = st.text_input(
-        "Modelo OpenAI",
-        value=os.getenv("OPENAI_MODEL", "gpt-5.4-mini"),
+    model_options = ["gpt-5.4-nano", "gpt-5.4-mini", "gpt-5.4"]
+    default_schema_model = (
+        os.getenv("OPENAI_SCHEMA_MODEL") or os.getenv("OPENAI_MODEL", "gpt-5.4-nano")
+    ).strip()
+    default_report_model = (
+        os.getenv("OPENAI_REPORT_MODEL") or os.getenv("OPENAI_MODEL", "gpt-5.4-mini")
     ).strip()
 
+    schema_model_input = st.selectbox(
+        "Modelo — Etapa 2 (Esquema)",
+        options=model_options,
+        index=model_options.index(default_schema_model)
+        if default_schema_model in model_options
+        else 0,
+        help="gpt-5.4-nano é ~73% mais barato e protegido pela validação matemática.",
+    )
+    report_model_input = st.selectbox(
+        "Modelo — Etapa 5 (Relatório)",
+        options=model_options,
+        index=model_options.index(default_report_model)
+        if default_report_model in model_options
+        else 1,
+        help="gpt-5.4-mini entrega melhor redação executiva.",
+    )
+
+    st.divider()
+    st.subheader("Telemetria de Tokens & Custo")
+    usage_log = st.session_state.get("api_usage_log", {})
+    if usage_log:
+        total_in = sum(u["input_tokens"] for u in usage_log.values())
+        total_cached = sum(u["cached_tokens"] for u in usage_log.values())
+        total_out = sum(u["output_tokens"] for u in usage_log.values())
+        total_cost = sum(u["cost_usd"] for u in usage_log.values())
+
+        c_u1, c_u2 = st.columns(2)
+        c_u1.metric("Custo Acumulado", f"US$ {total_cost:.5f}")
+        c_u2.metric("Tokens Totais", f"{total_in + total_out:,}".replace(",", "."))
+        st.caption(
+            f"Entrada: {total_in:,} ({total_cached:,} em cache) | Saída: {total_out:,}".replace(
+                ",", "."
+            )
+        )
+        for step_name, u in usage_log.items():
+            st.caption(
+                f"• **{step_name}** (`{u['modelo']}`): {u['input_tokens']} in / "
+                f"{u['output_tokens']} out → **US$ {u['cost_usd']:.5f}**"
+            )
+    else:
+        st.caption("Nenhuma chamada à API realizada nesta sessão.")
+
     st.caption(
-        "Privacidade: todas as chamadas usam `store=False`. Irregularidades "
-        "estruturais da planilha ficam restritas ao Dashboard."
+        "Privacidade: todas as chamadas usam `store=False` e `reasoning='none'`. "
+        "Irregularidades estruturais ficam restritas ao Dashboard."
     )
 
 st.title("Spreadsheet Intelligence 2")
@@ -346,9 +391,17 @@ if not api_key_input:
 if run_ai_schema:
     with st.spinner("Classificando semântica e validando regras matemáticas..."):
         try:
+            schema_usage = {}
             inferred, _ = infer_sheet_schema(
-                triaged_table, model=model_input, api_key=api_key_input
+                triaged_table,
+                model=schema_model_input,
+                api_key=api_key_input,
+                usage_sink=schema_usage,
             )
+            if schema_usage:
+                st.session_state.setdefault("api_usage_log", {})[
+                    f"Esquema ({triage_sig[:6]})"
+                ] = schema_usage
             validation = validate_schema_against_data(triaged_table, inferred)
             st.session_state[schema_cache_key] = validation
             st.session_state.pop(confirmed_flag_key, None)
@@ -765,18 +818,39 @@ st.divider()
 st.header("5. Relatório Executivo Visual (PDF)")
 st.caption(
     "Gera um relatório executivo unificado com as principais descobertas no topo "
-    "(valores interpolados diretamente do JSON e validados por entidade) seguidas pelos gráficos."
+    "(com auditoria numérica contra os indicadores calculados) seguidas pelos gráficos."
 )
 
 exec_cache_key = f"v2_exec:{triage_sig}:{hash(report.to_report_json(indent=None))}"
 
-if st.button("Gerar Relatório Executivo", type="primary", disabled=not bool(api_key_input)):
-    with st.spinner("Gerando descobertas, interpolando métricas e auditando entidades..."):
+rep_b1, rep_b2 = st.columns([2, 1])
+with rep_b1:
+    run_exec_report = st.button(
+        "Gerar Relatório Executivo",
+        type="primary",
+        disabled=not bool(api_key_input) or exec_cache_key in st.session_state,
+    )
+with rep_b2:
+    if exec_cache_key in st.session_state and st.button("Regerar Relatório"):
+        del st.session_state[exec_cache_key]
+        run_exec_report = True
+
+if run_exec_report:
+    with st.spinner("Gerando descobertas executivas e auditando números..."):
         try:
+            report_usage = {}
             audited = generate_executive_report(
-                report, model=model_input, api_key=api_key_input
+                report,
+                model=report_model_input,
+                api_key=api_key_input,
+                usage_sink=report_usage,
             )
+            if report_usage:
+                st.session_state.setdefault("api_usage_log", {})[
+                    f"Relatório ({triage_sig[:6]})"
+                ] = report_usage
             st.session_state[exec_cache_key] = audited
+            st.rerun()
         except ExecutiveReportError as error:
             st.error(str(error))
 
@@ -784,13 +858,13 @@ if exec_cache_key in st.session_state:
     audited = st.session_state[exec_cache_key]
     if audited.auditoria_aprovada:
         st.success(
-            "Auditoria aprovada: 100% dos valores foram extraídos do JSON e conferem com as entidades citadas."
+            "Auditoria numérica aprovada: os valores citados conferem com os indicadores calculados."
         )
     else:
         details = audited.problemas_auditoria or [
             f"valores não encontrados: {', '.join(str(n) for n in audited.numeros_nao_encontrados)}"
         ]
-        st.warning("Auditoria numérica/entidade reprovada: " + " | ".join(details))
+        st.warning("Auditoria numérica: " + " | ".join(details))
 
     md_text = format_executive_report_markdown(audited)
     st.markdown(md_text)

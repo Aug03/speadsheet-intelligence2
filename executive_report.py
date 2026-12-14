@@ -1,28 +1,25 @@
 """Relatório Executivo Visual (Descobertas Unificadas no Topo + Gráficos) em PDF.
 
 Princípios do spreadsheet-intelligence2:
-- Envia à IA APENAS `report.to_report_dict()` (estatísticas limpas dos dados, sem ruído
-  estrutural da planilha como nulos, conversões ou linhas duplicadas).
+- Envia à IA APENAS o payload compacto de `report.to_report_dict()` (estatísticas limpas
+  dos dados, sem ruído estrutural da planilha como nulos, conversões ou linhas duplicadas).
 - Proíbe recomendações de limpeza/formatação de planilha e proíbe citar colunas vazias de
   contexto; exige nomear as categorias dominantes e seus pesos reais.
 - Unifica síntese e inferências em um único bloco coeso no topo da Página 1 (antes dos
   gráficos), seguido pelos gráficos que endossam as descobertas.
-- Fidelidade numérica e de entidade determinística: a IA retorna frases-template com
-  placeholders (`{v1}`, `{v2}`) + referências exatas ao JSON (`caminho_json`, `entidade`,
-  `formato`), e o código Python valida a posse do dado pela entidade citada, extrai o
-  valor real e formata no padrão pt-BR sem inventar unidades físicas/monetárias.
+- Auditoria numérica determinística: o código Python extrai todos os números escritos nas
+  descobertas (suportando pt-BR e sufixos %, k, M, B) e verifica se existem nos indicadores
+  calculados, bloqueando alucinações numéricas sem inventar unidades físicas/monetárias.
 """
 from __future__ import annotations
 
 import io
 import json
-import math
 import os
 import re
 import tempfile
-import unicodedata
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
 import matplotlib
 matplotlib.use("Agg")
@@ -33,63 +30,27 @@ from matplotlib.ticker import FuncFormatter
 from dotenv import load_dotenv
 from fpdf import FPDF
 from openai import APIConnectionError, APIError, AuthenticationError, OpenAI, RateLimitError
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from analyzer import AnalysisReport
+from schema_inference import extract_response_usage
 
 load_dotenv()
-
-ReferenceFormat = Literal["quantidade", "percentual", "inteiro"]
 
 
 class ExecutiveReportError(Exception):
     """Erro ao gerar ou validar o relatório executivo."""
 
 
-class MetricReference(BaseModel):
-    id: str = Field(
-        description="Identificador curto do placeholder usado no texto (ex.: 'v1', 'v2')."
-    )
-    caminho_json: str = Field(
-        description=(
-            "Caminho exato até o campo numérico no JSON usando pontos e colchetes "
-            "(ex.: 'indicadores.metricas[0].total', "
-            "'indicadores.por_categoria[0].principais[0].participacao_percentual', "
-            "'indicadores.serie_temporal.variacao_ultimo_periodo_percentual', "
-            "'resumo.registros')."
-        )
-    )
-    entidade: str | None = Field(
-        default=None,
-        description=(
-            "Nome exato da entidade dona deste número no mesmo objeto do JSON, quando existir: "
-            "valor de 'categoria' (em principais), 'coluna' (em metricas/por_categoria/anomalias_dados), "
-            "ou 'periodo' (em periodos/razao_valor_comparativo). Use null apenas para campos globais sem entidade."
-        ),
-    )
-    formato: ReferenceFormat = Field(
-        default="quantidade",
-        description=(
-            "'quantidade' para totais, médias, volumes ou valores numéricos; "
-            "'percentual' para participações, taxas ou variações percentuais (adiciona '%'); "
-            "'inteiro' para contagens de registros ou categorias."
-        ),
-    )
-
-
 class ExecutiveFindingItem(BaseModel):
     titulo: str = Field(
         description="Rótulo executivo curto (2 a 5 palavras) da descoberta."
     )
-    texto_template: str = Field(
+    texto: str = Field(
         description=(
-            "Frase objetiva (máximo 28 palavras) usando placeholders '{id}' (ex.: '{v1}') para TODOS os "
-            "números citados, nomeando explicitamente as categorias/períodos relevantes."
+            "Frase objetiva (máximo 28 palavras) citando os números exatos do JSON "
+            "(formatados no padrão pt-BR) e nomeando as categorias ou períodos relevantes."
         )
-    )
-    referencias: list[MetricReference] = Field(
-        default_factory=list,
-        description="Lista exata das referências ao JSON que preenchem os placeholders de `texto_template`.",
     )
 
 
@@ -105,10 +66,7 @@ class ExecutiveReportContent(BaseModel):
 
 class AuditedExecutiveReport(BaseModel):
     conteudo: ExecutiveReportContent
-    descobertas_renderizadas: list[dict[str, str]] = Field(
-        default_factory=list,
-        description="Lista de {'titulo': ..., 'texto': ...} já com os valores interpolados e formatados em pt-BR.",
-    )
+    descobertas_renderizadas: list[dict[str, str]] = Field(default_factory=list)
     auditoria_aprovada: bool
     numeros_nao_encontrados: list[float] = Field(default_factory=list)
     problemas_auditoria: list[str] = Field(default_factory=list)
@@ -118,302 +76,217 @@ REPORT_SYSTEM_PROMPT = """Você é um analista sênior de Business Intelligence 
 Receba o JSON de estatísticas limpas (`to_report_dict`) e produza uma lista única de 4 a 6 descobertas principais que serão exibidas no topo da Página 1 (antes dos gráficos).
 
 Regras estritas:
-1. Bloco único e coeso (4 a 6 descobertas): cubra, nesta ordem lógica:
-   - Desempenho geral da métrica principal (total ou média e volume de registros);
-   - Concentração e liderança nas principais dimensões categóricas (citando as categorias líderes e seus pesos);
-   - Comportamento temporal / variação recente (quando houver série temporal válida) ou destaque comparativo.
-2. ZERO dicas estruturais de planilha: NUNCA comente sobre nulos, formatação de células, cabeçalhos, linhas duplicadas ou qualidade da extração. Fale exclusivamente sobre o comportamento dos dados de negócio.
-3. Concentração com nomes reais das categorias (NUNCA cite apenas nomes de colunas):
-   - PROIBIDO escrever frases genéricas como "O volume está altamente concentrado em COLUNA_A e COLUNA_B" ou "Top 2 de Categoria somam X%".
-   - OBRIGATÓRIO citar as categorias dominantes (`principais[i].categoria`) e seus pesos individuais (`principais[i].participacao_percentual`) ou valores (`principais[i].valor`).
-   - Exemplo de padrão esperado: "Alta concentração em Categoria X ({v1} do total) e nos itens Categoria Y ({v2}) e Categoria Z ({v3})".
-4. Referências determinísticas ao JSON (ZERO números soltos no texto):
-   - NUNCA escreva valores numéricos diretamente em `texto_template` (exceto rótulos exatos de período ou nomes de categoria que já contenham dígitos, como '2026-11').
-   - Para TODO número citado, insira um placeholder `{v1}`, `{v2}`, ... em `texto_template` e declare a referência correspondente em `referencias` com:
-     * `caminho_json`: caminho exato no JSON (ex.: `indicadores.por_categoria[0].principais[0].participacao_percentual`);
-     * `entidade`: nome exato da entidade dona do número no mesmo objeto JSON (`categoria`, `coluna` ou `periodo`);
-     * `formato`: `'quantidade'`, `'percentual'` ou `'inteiro'`.
-   - O código Python validará se `entidade` corresponde ao objeto apontado por `caminho_json` e formatará os números automaticamente no padrão pt-BR (não inclua símbolos de moeda ou unidades inventadas).
+1. Bloco único e coeso (4 a 6 descobertas): cubra desempenho geral da métrica principal, liderança/concentração nas dimensões categóricas e comportamento temporal ou destaque comparativo.
+2. ZERO dicas estruturais de planilha: NUNCA comente sobre nulos, formatação de células, cabeçalhos, linhas duplicadas ou qualidade da extração. Fale exclusivamente sobre os dados de negócio.
+3. Nomeie as categorias dominantes (`principais[i].categoria`) e seus pesos (`participacao_percentual`) ou valores (`valor`) reais, sem inventar unidades monetárias ou físicas ausentes no JSON.
+4. Fidelidade numérica: cite APENAS valores que existam no JSON recebido (formatados no padrão pt-BR, como `1.234,56` ou `-2,9%`), sem fazer contas mentais extras.
 5. Respeite o tipo de agregação: se `operacao` for 'media', refira-se sempre à média (nunca chame média de 'total').
 6. Série temporal: "último período" é SEMPRE `ultimo_periodo_com_dado`, comparado a `periodo_anterior_com_dado`. Se `ordem_suspeita` for true ou `lacunas_internas` > 0, NÃO conclua nada sobre tendência, pico ou vale temporal.
-7. Para relacionar valor e comparativo use somente `razao_valor_comparativo` (já calculada)."""
+7. Para relacionar valor e comparativo use somente `razoes_chave` / `razao_valor_comparativo`."""
 
 
 # ---------------------------------------------------------------------------
-# Formatação pt-BR Determinística (sem inventar unidades físicas/monetárias)
+# Auditoria Numérica Simples (sem placeholders ou checagem rígida de entidade)
 # ---------------------------------------------------------------------------
-def format_pt_br_value(val: float, fmt: ReferenceFormat = "quantidade") -> str:
-    """Formata um número no padrão pt-BR conforme o tipo da variável, sem inventar unidades."""
-    num = float(val)
-    if abs(num) < 1e-12:
-        num = 0.0
-
-    if fmt == "percentual":
-        if num != 0.0 and abs(num) < 0.1:
-            return f"{num:.2f}".replace(".", ",") + "%"
-        return f"{num:.1f}".replace(".", ",") + "%"
-
-    if fmt == "inteiro":
-        return f"{int(round(num)):,}".replace(",", ".")
-
-    # fmt == "quantidade"
-    abs_v = abs(num)
-    if abs_v >= 1_000_000_000:
-        scaled = num / 1_000_000_000
-        unit = "bilhão" if abs(scaled) < 2.0 else "bilhões"
-        formatted = f"{scaled:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
-        return f"{formatted} {unit}"
-
-    if abs_v >= 1_000_000:
-        scaled = num / 1_000_000
-        decimals = 2 if abs(scaled) < 10.0 else 1
-        formatted = f"{scaled:,.{decimals}f}".replace(",", "X").replace(".", ",").replace("X", ".")
-        return f"{formatted}M"
-
-    if abs(num - round(num)) < 1e-9:
-        return f"{int(round(num)):,}".replace(",", ".")
-
-    if abs_v >= 1.0:
-        return f"{num:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
-
-    trimmed = f"{num:.4f}".rstrip("0").rstrip(".")
-    return trimmed.replace(".", ",")
+_THOUSANDS_BR_RE = re.compile(r"[-+]?\d{1,3}(?:\.\d{3})+(?:,\d+)?(?:\s?(?:%|k|M|B)\b)?")
+_SIMPLE_NUM_RE = re.compile(r"(?<![\w/.-])[-+]?\d+(?:[.,]\d+)?(?:\s?(?:%|k|M|B)\b)?(?![\w/.-])")
+_DIGITS_IN_STR_RE = re.compile(r"\d+(?:[.,]\d+)?")
 
 
-# ---------------------------------------------------------------------------
-# Resolução Determinística de Caminhos JSON & Auditoria de Entidade
-# ---------------------------------------------------------------------------
-_PATH_TOKEN_RE = re.compile(r"([^\.\[\]]+)|\[(\d+)\]")
-_PLACEHOLDER_RE = re.compile(r"\{([a-zA-Z0-9_]+)\}")
-_NUM_IN_TEXT_RE = re.compile(r"(?<![\w/-])[-+]?\d+(?:[.,]\d+)?(?:\s?%)?(?![\w/-])")
-
-
-def _norm_entity(text: Any) -> str:
-    s = unicodedata.normalize("NFKC", str(text)).strip().lower()
-    return re.sub(r"\s+", " ", s)
-
-
-def _numbers_in_text(text: str) -> list[float]:
+def _extract_numbers_from_text(text: str) -> list[float]:
+    """Extrai números escritos no texto (suporta milhar/decimal pt-BR e sufixos %, k, M, B)."""
     out: list[float] = []
-    for tok in _NUM_IN_TEXT_RE.findall(text):
+
+    def _clean_token(raw: str) -> float | None:
+        cleaned = re.sub(r"(?:%|k|M|B)$", "", raw.strip()).strip()
         try:
-            out.append(float(tok.replace("%", "").strip().replace(",", ".")))
+            return float(cleaned)
         except ValueError:
-            continue
+            return None
+
+    def _consume_br(m: re.Match[str]) -> str:
+        val = _clean_token(m.group(0).replace(".", "").replace(",", "."))
+        if val is not None:
+            out.append(val)
+        return " "
+
+    cleaned_text = _THOUSANDS_BR_RE.sub(_consume_br, text)
+    for tok in _SIMPLE_NUM_RE.findall(cleaned_text):
+        val = _clean_token(tok.replace(",", "."))
+        if val is not None:
+            out.append(val)
     return out
 
 
-def _collect_string_labels(obj: Any, bucket: set[str]) -> None:
+def _collect_allowed_numbers(obj: Any, bucket: set[float]) -> None:
+    """Coleta todos os números do JSON (incluindo escalas k/M/B e dígitos em rótulos)."""
+    if isinstance(obj, bool) or obj is None:
+        return
     if isinstance(obj, str):
-        s = obj.strip()
-        if s:
-            bucket.add(s)
+        for tok in _DIGITS_IN_STR_RE.findall(obj):
+            try:
+                bucket.add(abs(float(tok.replace(",", "."))))
+            except ValueError:
+                pass
+        return
+    if isinstance(obj, (int, float)):
+        val = abs(float(obj))
+        bucket.add(val)
+        if val >= 1_000:
+            bucket.add(val / 1_000)
+        if val >= 1_000_000:
+            bucket.add(val / 1_000_000)
+        if val >= 1_000_000_000:
+            bucket.add(val / 1_000_000_000)
         return
     if isinstance(obj, dict):
         for v in obj.values():
-            _collect_string_labels(v, bucket)
+            _collect_allowed_numbers(v, bucket)
     elif isinstance(obj, (list, tuple)):
         for item in obj:
-            _collect_string_labels(item, bucket)
+            _collect_allowed_numbers(item, bucket)
 
 
-def _resolve_json_path(
-    payload: dict[str, Any], path: str
-) -> tuple[float, list[dict[str, Any]], list[int]]:
-    """Navega em `payload` seguindo `caminho_json` e retorna (valor_numerico, dicts_ancestrais, indices_lista)."""
-    clean = path.strip()
-    if clean.startswith("$"):
-        clean = clean[1:]
-    clean = clean.lstrip(".")
-    if not clean:
-        raise ValueError("Caminho JSON vazio.")
-
-    pos = 0
-    tokens: list[tuple[str, str | int]] = []
-    while pos < len(clean):
-        if clean[pos] == ".":
-            pos += 1
-            if pos >= len(clean) or clean[pos] == ".":
-                raise ValueError(f"Sintaxe inválida no caminho JSON: '{path}'.")
-            continue
-        m = _PATH_TOKEN_RE.match(clean, pos)
-        if not m:
-            raise ValueError(f"Token inválido em '{path}' na posição {pos}.")
-        if m.group(1) is not None:
-            tokens.append(("key", m.group(1)))
-        else:
-            tokens.append(("idx", int(m.group(2))))
-        pos = m.end()
-
-    curr: Any = payload
-    ancestors: list[dict[str, Any]] = []
-    list_indices: list[int] = []
-    for kind, tok in tokens:
-        if kind == "key":
-            if not isinstance(curr, dict) or tok not in curr:
-                raise KeyError(f"Campo '{tok}' não encontrado em '{path}'.")
-            ancestors.append(curr)
-            curr = curr[tok]
-        else:
-            if not isinstance(curr, (list, tuple)) or not (0 <= int(tok) < len(curr)):
-                raise IndexError(f"Índice [{tok}] fora dos limites em '{path}'.")
-            list_indices.append(int(tok))
-            curr = curr[int(tok)]
-
-    if isinstance(curr, bool) or curr is None or not isinstance(curr, (int, float)):
-        raise TypeError(f"O destino de '{path}' não é numérico ({type(curr).__name__}).")
-    val = float(curr)
-    if math.isnan(val) or math.isinf(val):
-        raise ValueError(f"Valor inválido (NaN/Inf) em '{path}'.")
-    return val, ancestors, list_indices
-
-
-def _verify_entity_binding(
-    ref: MetricReference,
-    sentence_template: str,
-    ancestors: list[dict[str, Any]],
-    list_indices: list[int],
-) -> str | None:
-    """Verifica se o nó JSON apontado realmente pertence à entidade citada na frase."""
-    parent = ancestors[-1] if ancestors else {}
-    norm_sentence = _norm_entity(sentence_template)
-
-    # Caso 1: Matriz cruzada (cruzamento_dimensoes.matriz[r][c])
-    if "matriz" in parent and "linhas" in parent and "colunas" in parent and len(list_indices) >= 2:
-        r_idx, c_idx = list_indices[-2], list_indices[-1]
-        linhas = parent.get("linhas", [])
-        colunas = parent.get("colunas", [])
-        if 0 <= r_idx < len(linhas) and 0 <= c_idx < len(colunas):
-            r_ent, c_ent = str(linhas[r_idx]), str(colunas[c_idx])
-            if ref.entidade:
-                norm_decl = _norm_entity(ref.entidade)
-                if _norm_entity(r_ent) not in norm_decl and _norm_entity(c_ent) not in norm_decl:
-                    return (
-                        f"Referência '{{{ref.id}}}' ({ref.caminho_json}) corresponde a "
-                        f"'{r_ent}' × '{c_ent}', não a '{ref.entidade}'."
-                    )
-            if _norm_entity(r_ent) not in norm_sentence and _norm_entity(c_ent) not in norm_sentence:
-                return (
-                    f"Referência '{{{ref.id}}}' pertence ao cruzamento '{r_ent}' × '{c_ent}', "
-                    "não citado na frase."
-                )
-        return None
-
-    # Caso 2: Objeto de categoria, período ou coluna
-    entity_key: str | None = None
-    actual_entity: str | None = None
-    for candidate_key in ("categoria", "periodo", "coluna"):
-        if candidate_key in parent and parent[candidate_key] is not None:
-            entity_key = candidate_key
-            actual_entity = str(parent[candidate_key])
-            break
-
-    if entity_key is not None and actual_entity is not None:
-        if ref.entidade is not None and ref.entidade.strip() != "":
-            if _norm_entity(ref.entidade) != _norm_entity(actual_entity):
-                return (
-                    f"Referência '{{{ref.id}}}' ({ref.caminho_json}) pertence a "
-                    f"{entity_key}='{actual_entity}', não a '{ref.entidade}'."
-                )
-        if entity_key in ("categoria", "periodo") and _norm_entity(actual_entity) not in norm_sentence:
-            return (
-                f"Referência '{{{ref.id}}}' pertence a {entity_key}='{actual_entity}', "
-                "que não está mencionada na frase."
-            )
-        return None
-
-    # Caso 3: Objeto sem chave direta de entidade (ex.: resumo ou serie_temporal raiz)
-    if ref.entidade is not None and ref.entidade.strip() != "":
-        allowed_meta = {
-            _norm_entity(v)
-            for v in parent.values()
-            if isinstance(v, str) and v.strip() != ""
-        }
-        if allowed_meta and _norm_entity(ref.entidade) not in allowed_meta:
-            return (
-                f"Referência '{{{ref.id}}}' ({ref.caminho_json}) declarou entidade='{ref.entidade}', "
-                "incompatível com o escopo do campo no JSON."
-            )
-
-    return None
-
-
-def _resolve_and_audit_findings(
-    content: ExecutiveReportContent,
-    report_payload: dict[str, Any],
+def _audit_report_numbers(
+    content: ExecutiveReportContent, report_payload: dict[str, Any]
 ) -> tuple[list[dict[str, str]], bool, list[float], list[str]]:
-    """Interpola os placeholders a partir do JSON e audita caminho, entidade e ausência de chutes."""
+    """Confere se os números escritos nas descobertas existem no JSON calculado."""
+    allowed: set[float] = {1.0, 2.0, 3.0, 4.0, 5.0}
+    _collect_allowed_numbers(report_payload, allowed)
+
     rendered: list[dict[str, str]] = []
+    missing: list[float] = []
     problems: list[str] = []
-    ungrounded_numbers: list[float] = []
-
-    known_labels: set[str] = set()
-    _collect_string_labels(report_payload, known_labels)
-    sorted_labels = sorted(known_labels, key=len, reverse=True)
-
-    for idx, item in enumerate(content.descobertas, start=1):
-        ref_map: dict[str, MetricReference] = {}
-        for ref in item.referencias:
-            if ref.id in ref_map:
-                problems.append(
-                    f"Descoberta {idx}: identificador de referência duplicado '{{{ref.id}}}'."
-                )
-            ref_map[ref.id] = ref
-
-        placeholders_in_text = _PLACEHOLDER_RE.findall(item.texto_template)
-        for ph in placeholders_in_text:
-            if ph not in ref_map:
-                problems.append(
-                    f"Descoberta {idx}: placeholder '{{{ph}}}' usado no texto sem referência declarada."
-                )
-
-        resolved_strings: dict[str, str] = {}
-        for ref_id, ref in ref_map.items():
-            if ref_id not in placeholders_in_text:
-                problems.append(
-                    f"Descoberta {idx}: referência '{{{ref_id}}}' declarada mas não utilizada no texto."
-                )
-            try:
-                num_val, ancestors, list_indices = _resolve_json_path(
-                    report_payload, ref.caminho_json
-                )
-            except (ValueError, KeyError, IndexError, TypeError) as exc:
-                problems.append(f"Descoberta {idx} ('{{{ref_id}}}'): {exc}")
-                continue
-
-            binding_err = _verify_entity_binding(
-                ref, item.texto_template, ancestors, list_indices
-            )
-            if binding_err:
-                problems.append(f"Descoberta {idx}: {binding_err}")
-                continue
-
-            resolved_strings[ref_id] = format_pt_br_value(num_val, ref.formato)
-
-        # Verifica se a IA inseriu números literais soltos fora dos placeholders e rótulos conhecidos
-        stripped_template = _PLACEHOLDER_RE.sub(" ", item.texto_template)
-        for lbl in sorted_labels:
-            if any(ch.isdigit() for ch in lbl):
-                stripped_template = stripped_template.replace(lbl, " ")
-        for stray in _numbers_in_text(stripped_template):
-            if stray not in ungrounded_numbers:
-                ungrounded_numbers.append(stray)
-            problems.append(
-                f"Descoberta {idx}: número literal '{stray}' escrito diretamente no texto sem referência ao JSON."
-            )
-
-        def _replace_match(m: re.Match[str]) -> str:
-            key = m.group(1)
-            return resolved_strings.get(key, f"[{key}]")
-
-        final_text = _PLACEHOLDER_RE.sub(_replace_match, item.texto_template)
-        rendered.append({"titulo": item.titulo.strip(), "texto": final_text.strip()})
 
     if not content.descobertas:
         problems.append("Nenhuma descoberta executiva retornada pela IA.")
 
-    approved = len(problems) == 0 and len(ungrounded_numbers) == 0
-    return rendered, approved, ungrounded_numbers, problems
+    for idx, item in enumerate(content.descobertas, start=1):
+        titulo = item.titulo.strip()
+        texto = item.texto.strip()
+        rendered.append({"titulo": titulo, "texto": texto})
+
+        for num in _extract_numbers_from_text(texto):
+            target = abs(float(num))
+            grounded = any(abs(target - a) <= max(0.15, a * 0.02) for a in allowed)
+            if not grounded:
+                if num not in missing:
+                    missing.append(num)
+                problems.append(
+                    f"Descoberta {idx}: número '{num}' não encontrado nos indicadores."
+                )
+
+    approved = len(problems) == 0 and len(missing) == 0
+    return rendered, approved, missing, problems
+
+
+def _compact_payload_for_llm(payload: dict[str, Any]) -> dict[str, Any]:
+    """Remove os 36 pontos brutos e a matriz 5x4 do prompt do LLM, preservando índices reais para auditoria."""
+    resumo = {
+        k: v
+        for k, v in (payload.get("resumo") or {}).items()
+        if k != "colunas_por_tipo"
+    }
+    ind = payload.get("indicadores") or {}
+
+    metricas_compactas = [
+        {
+            k: m[k]
+            for k in (
+                "coluna",
+                "papel",
+                "agregacao_principal",
+                "total",
+                "media",
+                "mediana",
+                "minimo",
+                "maximo",
+                "preenchidos",
+            )
+            if k in m
+        }
+        for m in (ind.get("metricas") or [])[:4]
+    ]
+
+    categorias_compactas = [
+        {
+            "coluna": cat.get("coluna"),
+            "metrica": cat.get("metrica"),
+            "operacao": cat.get("operacao"),
+            "total_categorias": cat.get("total_categorias"),
+            "concentracao_top2_percentual": cat.get("concentracao_top2_percentual"),
+            "concentracao_top3_percentual": cat.get("concentracao_top3_percentual"),
+            "principais": (cat.get("principais") or [])[:3],
+        }
+        for cat in (ind.get("por_categoria") or [])[:3]
+    ]
+
+    compact_ind: dict[str, Any] = {
+        "metricas": metricas_compactas,
+        "por_categoria": categorias_compactas,
+    }
+
+    ts = ind.get("serie_temporal")
+    if isinstance(ts, dict):
+        periodos = ts.get("periodos") or []
+        alvos = {
+            ts.get("ultimo_periodo_com_dado"),
+            ts.get("periodo_anterior_com_dado"),
+            ts.get("melhor_periodo"),
+            ts.get("pior_periodo"),
+        }
+        alvos.discard(None)
+
+        pontos_chave: list[dict[str, Any]] = []
+        for idx, p in enumerate(periodos):
+            if p.get("valor") is None:
+                continue
+            if not pontos_chave or p.get("periodo") in alvos:
+                item = {
+                    "indice_periodos": idx,
+                    "periodo": p["periodo"],
+                    "valor": p["valor"],
+                }
+                if p.get("valor_comparativo") is not None:
+                    item["valor_comparativo"] = p["valor_comparativo"]
+                pontos_chave.append(item)
+
+        razoes = ts.get("razao_valor_comparativo") or []
+        razoes_chave = []
+        if razoes:
+            indices_r = sorted({0, len(razoes) - 1})
+            razoes_chave = [
+                {
+                    "indice_razao": idx,
+                    "periodo": razoes[idx]["periodo"],
+                    "razao_percentual": razoes[idx]["razao_percentual"],
+                }
+                for idx in indices_r
+            ]
+
+        ts_compacto = {
+            k: v
+            for k, v in ts.items()
+            if k not in {"periodos", "razao_valor_comparativo"}
+        }
+        ts_compacto["pontos_chave"] = pontos_chave
+        if razoes_chave:
+            ts_compacto["razoes_chave"] = razoes_chave
+        compact_ind["serie_temporal"] = ts_compacto
+
+    anomalias_compactas = [
+        {
+            k: a[k]
+            for k in ("tipo", "coluna", "gravidade", "quantidade", "percentual_registros")
+            if k in a
+        }
+        for a in (payload.get("anomalias_dados") or [])[:3]
+    ]
+
+    out: dict[str, Any] = {"resumo": resumo, "indicadores": compact_ind}
+    if anomalias_compactas:
+        out["anomalias_dados"] = anomalias_compactas
+    return out
 
 
 def generate_executive_report(
@@ -421,9 +294,14 @@ def generate_executive_report(
     client: Any | None = None,
     model: str | None = None,
     api_key: str | None = None,
+    usage_sink: dict[str, Any] | None = None,
 ) -> AuditedExecutiveReport:
-    """Gera descobertas executivas unificadas, resolve valores do JSON e audita entidades."""
-    resolved_model = (model or os.getenv("OPENAI_MODEL", "gpt-5.4-mini")).strip()
+    """Gera descobertas executivas unificadas e audita os números citados contra o JSON."""
+    resolved_model = (
+        model
+        or os.getenv("OPENAI_REPORT_MODEL")
+        or os.getenv("OPENAI_MODEL", "gpt-5.4-mini")
+    ).strip()
     if client is None:
         resolved_key = (api_key or os.getenv("OPENAI_API_KEY", "")).strip()
         if not resolved_key or resolved_key == "cole_sua_chave_localmente":
@@ -433,17 +311,21 @@ def generate_executive_report(
         client = OpenAI(api_key=resolved_key)
 
     payload = report.to_report_dict()
+    llm_payload = _compact_payload_for_llm(payload)
     user_prompt = (
         "Gere o relatório executivo unificado com base exclusivamente nestes indicadores:\n"
-        + json.dumps(payload, ensure_ascii=False, indent=2)
+        + json.dumps(llm_payload, ensure_ascii=False, separators=(",", ":"))
     )
 
     try:
         response = client.responses.parse(
-            model=model or resolved_model,
+            model=resolved_model,
             instructions=REPORT_SYSTEM_PROMPT,
             input=user_prompt,
             text_format=ExecutiveReportContent,
+            reasoning={"effort": "none"},
+            max_output_tokens=2048,
+            prompt_cache_key="si2_report_v1",
             store=False,
         )
     except AuthenticationError as exc:
@@ -460,6 +342,13 @@ def generate_executive_report(
         ) from exc
     except APIError as exc:
         raise ExecutiveReportError(f"Erro na API da OpenAI: {exc}") from exc
+    except ValidationError as exc:
+        raise ExecutiveReportError(
+            "A resposta do modelo veio incompleta ou inválida ao gerar o relatório. Tente novamente."
+        ) from exc
+
+    if usage_sink is not None:
+        usage_sink.update(extract_response_usage(response, resolved_model))
 
     parsed = getattr(response, "output_parsed", None)
     if parsed is None:
@@ -467,7 +356,7 @@ def generate_executive_report(
             "A IA não retornou um relatório estruturado válido."
         )
 
-    rendered, approved, ungrounded, problems = _resolve_and_audit_findings(
+    rendered, approved, ungrounded, problems = _audit_report_numbers(
         parsed, payload
     )
     return AuditedExecutiveReport(
@@ -483,7 +372,7 @@ def format_executive_report_markdown(audited: AuditedExecutiveReport) -> str:
     """Formata o relatório unificado em Markdown para exibição na interface."""
     c = audited.conteudo
     items = audited.descobertas_renderizadas or [
-        {"titulo": d.titulo, "texto": d.texto_template} for d in c.descobertas
+        {"titulo": d.titulo, "texto": d.texto} for d in c.descobertas
     ]
     lines = [
         f"### {c.titulo_relatorio}",
@@ -954,7 +843,7 @@ def generate_executive_report_pdf(
 
     # Bloco Único no Topo da Página 1 (antes dos gráficos)
     items = audited.descobertas_renderizadas or [
-        {"titulo": d.titulo, "texto": d.texto_template} for d in c.descobertas
+        {"titulo": d.titulo, "texto": d.texto} for d in c.descobertas
     ]
     pdf.set_font("Helvetica", "B", 10.5)
     pdf.set_text_color(30, 58, 138)

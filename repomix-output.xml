@@ -253,6 +253,8 @@ def test_period_order_catches_unmapped_and_duplicate_labels():
 <file path=".env.example">
 OPENAI_API_KEY=cole_sua_chave_localmente
 OPENAI_MODEL=gpt-5.4-mini
+OPENAI_SCHEMA_MODEL=gpt-5.4-nano
+OPENAI_REPORT_MODEL=gpt-5.4-mini
 </file>
 
 <file path=".gitignore">
@@ -1172,44 +1174,6 @@ def prepare_dataframe_for_display(df: pd.DataFrame, max_rows: int = 200) -> pd.D
     return preview
 </file>
 
-<file path="README.md">
-# Spreadsheet Intelligence 2
-
-Aplicação local em Streamlit para análise de planilhas corporativas (`.xlsx`, `.xls`, `.csv`) com foco em **versatilidade**, **zero heurísticas hardcoded de domínio**, **confirmação humana rigorosa antes dos cálculos** e **relatório executivo visual orientado a gráficos**.
-
-## Arquitetura em 5 Etapas
-
-1. **Ingestão Bruta & Triagem Estrutural (`data_processor.py`):**
-   - Remove automaticamente apenas linhas e colunas **100% vazias**.
-   - Permite escolher a linha de cabeçalho, excluir rodapés (`TOTAL`), ajustar separador/encoding de CSV e **nomear manualmente colunas `Unnamed:`** que contenham dados úteis antes da chamada à IA.
-2. **Inferência Semântica Leve (`schema_inference.py`):**
-   - Extrai amostra informativa (priorizando provas de formato decimal/milhar e datas > 12) e consulta a OpenAI (`store=False`, `gpt-5.4-mini` + Pydantic) em 1 única chamada.
-   - A IA é proibida de chutar formatos ambíguos (`confianca="incerta"`, `formato="neutro"`).
-   - Ordena rótulos categóricos de período (`ordem_periodos` por coluna) e identifica acumulados (`YTD`, `Ano`, `Total`) sem regex hardcoded.
-3. **Portão Bloqueante de Confirmação (`app.py` + `check_schema_ready_for_analysis`):**
-   - Nenhum cálculo roda antes de você clicar em **Confirmar Esquema e Calcular**.
-   - Detecta formatos mistos (`BR` + `US` ou `DMY` + `MDY` na mesma coluna), bloqueia ambiguidades não resolvidas e exibe explicitamente a regra de agregação de cada coluna (`Soma + Média` vs. `Apenas Média/Mediana`).
-4. **Motor Analítico & Dashboard (`analyzer.py`):**
-   - Nunca soma `percentual`, `preco` ou `metrica` (em KPIs, rankings ou séries temporais).
-   - Isola todas as irregularidades estruturais da planilha (nulos, duplicatas, erros de fórmula, unidades mistas) exclusivamente na aba de diagnóstico do Dashboard.
-5. **Relatório Executivo Visual (`executive_report.py`):**
-   - Gera **3 gráficos compostos** (Evolução Temporal + Variação %, Concentração por Dimensões e Matriz Cruzada/Distribuição) + bullets concisos auditados numericamente.
-
-## Instalação e Execução
-
-```powershell
-py -m venv .venv
-.\.venv\Scripts\Activate.ps1
-pip install -r requirements.txt
-copy .env.example .env
-# Preencha OPENAI_API_KEY no arquivo .env
-
-pytest -v
-python check_api.py
-streamlit run app.py
-```
-</file>
-
 <file path="requirements.txt">
 streamlit>=1.38,<2.0
 pandas>=2.1,<3.0
@@ -1221,412 +1185,6 @@ python-dotenv>=1.0,<2.0
 matplotlib>=3.8,<4.0
 fpdf2>=2.8,<3.0
 pytest>=8.0,<9.0
-</file>
-
-<file path="tests/test_analyzer_v2.py">
-import pandas as pd
-import pytest
-
-from analyzer import analyze_dataframe
-from data_processor import DataFileError
-from executive_report import (
-    AuditedExecutiveReport,
-    ExecutiveFindingItem,
-    ExecutiveReportContent,
-    MetricReference,
-    _resolve_and_audit_findings,
-    format_pt_br_value,
-    generate_executive_report_pdf,
-)
-from schema_inference import ColumnSchema, PeriodOrderItem, SheetSchema
-
-
-def test_gatekeeper_blocks_unconfirmed_schema():
-    df = pd.DataFrame({"Vendas": ["1,250", "2,500"]})
-    unconfirmed = SheetSchema(
-        colunas=[
-            ColumnSchema(
-                coluna="Vendas",
-                tipo="numerico",
-                papel="valor",
-                formato_numero="neutro",
-                confianca="incerta",
-                justificativa="ambíguo",
-            )
-        ]
-    )
-    with pytest.raises(DataFileError, match="ambiguidades"):
-        analyze_dataframe(df, unconfirmed)
-
-
-def test_non_additive_roles_never_sum_in_metrics_rankings_or_series():
-    df = pd.DataFrame(
-        {
-            "Periodo": ["Q1", "Q1", "Q2"],
-            "Regiao": ["Sul", "Sul", "Norte"],
-            "Margem": ["10,0%", "20,0%", "30,0%"],
-        }
-    )
-    schema = SheetSchema(
-        metrica_principal="Margem",
-        coluna_data_principal="Periodo",
-        colunas=[
-            ColumnSchema(
-                coluna="Periodo",
-                tipo="categorico",
-                papel="periodo",
-                confianca="alta",
-                justificativa="trimestre",
-                ordem_periodos=[
-                    PeriodOrderItem(rotulo="Q1", ordem=1, eh_agregado=False),
-                    PeriodOrderItem(rotulo="Q2", ordem=2, eh_agregado=False),
-                ],
-            ),
-            ColumnSchema(
-                coluna="Regiao",
-                tipo="categorico",
-                confianca="alta",
-                justificativa="dimensão",
-            ),
-            ColumnSchema(
-                coluna="Margem",
-                tipo="numerico",
-                papel="percentual",
-                formato_numero="BR",
-                confianca="alta",
-                justificativa="percentual",
-            ),
-        ],
-    )
-    report = analyze_dataframe(df, schema)
-    m_entry = report.indicadores["metricas"][0]
-    assert "total" not in m_entry
-    assert m_entry["media"] == 20.0
-
-    rk = report.indicadores["por_categoria"][0]
-    assert rk["operacao"] == "media"
-    sul_item = next(x for x in rk["principais"] if x["categoria"] == "Sul")
-    assert sul_item["valor"] == 15.0  # média de 10 e 20, jamais 30!
-
-    ts = report.indicadores["serie_temporal"]
-    assert ts["operacao"] == "media"
-    q1 = next(p for p in ts["periodos"] if p["periodo"] == "Q1")
-    assert q1["valor"] == 15.0
-
-
-def test_categorical_period_excludes_aggregates_and_preserves_gaps_as_none():
-    df = pd.DataFrame(
-        {
-            "Safra": ["25/26-01-MAR", "25/26-02-ABR", "25/26-03-MAI", "YTD 25/26"],
-            "Regiao": ["SP", "RJ", "SP", "SP"],
-            "Canal": ["Direto", "Indireto", "Direto", "Direto"],
-            "Receita": [100.0, 150.0, None, 250.0],
-        }
-    )
-    schema = SheetSchema(
-        metrica_principal="Receita",
-        coluna_data_principal="Safra",
-        colunas=[
-            ColumnSchema(
-                coluna="Safra",
-                tipo="categorico",
-                papel="periodo",
-                confianca="alta",
-                justificativa="safra",
-                ordem_periodos=[
-                    PeriodOrderItem(rotulo="25/26-01-MAR", ordem=1, eh_agregado=False),
-                    PeriodOrderItem(rotulo="25/26-02-ABR", ordem=2, eh_agregado=False),
-                    PeriodOrderItem(rotulo="25/26-03-MAI", ordem=3, eh_agregado=False),
-                    PeriodOrderItem(rotulo="YTD 25/26", ordem=4, eh_agregado=True),
-                ],
-            ),
-            ColumnSchema(coluna="Regiao", tipo="categorico", confianca="alta", justificativa="dim"),
-            ColumnSchema(coluna="Canal", tipo="categorico", confianca="alta", justificativa="dim"),
-            ColumnSchema(
-                coluna="Receita",
-                tipo="numerico",
-                papel="valor",
-                formato_numero="neutro",
-                confianca="alta",
-                justificativa="valor",
-            ),
-        ],
-    )
-    report = analyze_dataframe(df, schema)
-    ts = report.indicadores["serie_temporal"]
-    assert [p["periodo"] for p in ts["periodos"]] == [
-        "25/26-01-MAR",
-        "25/26-02-ABR",
-        "25/26-03-MAI",
-    ]
-    # Período futuro sem realização fica None, não 0.0
-    assert ts["periodos"][2]["valor"] is None
-    assert ts["periodos_agregados_excluidos"] == [{"periodo": "YTD 25/26", "valor": 250}]
-
-    # Payload do relatório omite ruído estrutural
-    rep_dict = report.to_report_dict()
-    assert "conversoes" not in rep_dict
-    assert "avisos_qualidade" not in rep_dict
-
-    # Gera PDF completo com os 3 gráficos compostos
-    audited = AuditedExecutiveReport(
-        conteudo=ExecutiveReportContent(
-            titulo_relatorio="Analise Comercial",
-            sintese_bullets=["Receita avancou 50% entre marco e abril."],
-            inferencias=[
-                DataInsightItem(
-                    titulo="Crescimento no segundo mes",
-                    inferencia="A receita subiu de 100 para 150 em abril (+50%).",
-                    valores_citados=[100.0, 150.0, 50.0],
-                )
-            ],
-        ),
-        auditoria_aprovada=True,
-        numeros_nao_encontrados=[],
-    )
-    pdf_bytes = generate_executive_report_pdf(audited, report=report)
-    assert pdf_bytes.startswith(b"%PDF")
-
-
-def test_high_cardinality_categorical_period_uses_configured_sort_rule():
-    labels = [f"2026-W{w:02d}" for w in range(1, 66)]
-    df = pd.DataFrame(
-        {
-            "Semana": list(reversed(labels)),
-            "Volume": list(range(1, 66)),
-        }
-    )
-    schema = SheetSchema(
-        metrica_principal="Volume",
-        coluna_data_principal="Semana",
-        colunas=[
-            ColumnSchema(
-                coluna="Semana",
-                tipo="categorico",
-                papel="periodo",
-                confianca="alta",
-                justificativa="65 semanas fiscais",
-                ordem_periodos=[],
-                ordenacao_alta_cardinalidade="natural",
-            ),
-            ColumnSchema(
-                coluna="Volume",
-                tipo="numerico",
-                papel="quantidade",
-                formato_numero="neutro",
-                confianca="alta",
-                justificativa="volume",
-            ),
-        ],
-    )
-    report = analyze_dataframe(df, schema)
-    ts = report.indicadores["serie_temporal"]
-    assert ts["inicio"] == "2026-W01"
-    assert ts["fim"] == "2026-W65"
-
-
-def test_non_computational_columns_never_block_gatekeeper():
-    df = pd.DataFrame(
-        {
-            "ID_Cliente": ["00123", "00456"],
-            "Obs": ["1,250", "04/05/2026"],
-            "Total": [500.0, 700.0],
-        }
-    )
-    schema = SheetSchema(
-        metrica_principal="Total",
-        colunas=[
-            ColumnSchema(
-                coluna="ID_Cliente",
-                tipo="identificador",
-                formato_numero="BR",
-                confianca="baixa",
-                justificativa="id",
-            ),
-            ColumnSchema(
-                coluna="Obs",
-                tipo="texto",
-                formato_data="DMY",
-                confianca="incerta",
-                justificativa="texto livre",
-            ),
-            ColumnSchema(
-                coluna="Total",
-                tipo="numerico",
-                papel="valor",
-                formato_numero="neutro",
-                confianca="alta",
-                justificativa="total",
-            ),
-        ],
-    )
-    report = analyze_dataframe(df, schema)
-    assert report.dataframe["ID_Cliente"].tolist() == ["00123", "00456"]
-    assert report.indicadores["metricas"][0]["total"] == 1200
-
-
-def test_resolve_and_audit_interpolates_pt_br_and_enforces_entity_binding():
-    payload = {
-        "resumo": {"registros": 450},
-        "indicadores": {
-            "metricas": [{"coluna": "Volume", "total": 1774700000}],
-            "por_categoria": [
-                {
-                    "coluna": "Segmento",
-                    "principais": [
-                        {"categoria": "Posto Revendedor", "valor": 1394914200, "participacao_percentual": 78.6},
-                        {"categoria": "Consumidor Final", "valor": 379785800, "participacao_percentual": 21.4},
-                    ],
-                }
-            ],
-            "serie_temporal": {"variacao_ultimo_periodo_percentual": -14.9},
-        },
-    }
-
-    valid_content = ExecutiveReportContent(
-        titulo_relatorio="Analise de Volume",
-        descobertas=[
-            ExecutiveFindingItem(
-                titulo="Desempenho e Concentracao",
-                texto_template=(
-                    "Volume total de {v1} em {v2} registros, com alta concentracao em "
-                    "Posto Revendedor ({v3}) e retracao recente de {v4}."
-                ),
-                referencias=[
-                    MetricReference(
-                        id="v1",
-                        caminho_json="indicadores.metricas[0].total",
-                        entidade="Volume",
-                        formato="quantidade",
-                    ),
-                    MetricReference(id="v2", caminho_json="resumo.registros", formato="inteiro"),
-                    MetricReference(
-                        id="v3",
-                        caminho_json="indicadores.por_categoria[0].principais[0].participacao_percentual",
-                        entidade="Posto Revendedor",
-                        formato="percentual",
-                    ),
-                    MetricReference(
-                        id="v4",
-                        caminho_json="indicadores.serie_temporal.variacao_ultimo_periodo_percentual",
-                        formato="percentual",
-                    ),
-                ],
-            )
-        ],
-    )
-    rendered, ok, missing, probs = _resolve_and_audit_findings(valid_content, payload)
-    assert ok is True, probs
-    assert not missing and not probs
-    assert rendered[0]["texto"] == (
-        "Volume total de 1,77 bilhão em 450 registros, com alta concentracao em "
-        "Posto Revendedor (78,6%) e retracao recente de -14,9%."
-    )
-    assert format_pt_br_value(1_774_700, "quantidade") == "1,77M"
-
-    # Bloqueia número pertencente a 'Consumidor Final' quando atribuído a 'Posto Revendedor'
-    wrong_entity = ExecutiveReportContent(
-        titulo_relatorio="Teste Entidade Trocada",
-        descobertas=[
-            ExecutiveFindingItem(
-                titulo="Atribuicao errada",
-                texto_template="Posto Revendedor responde por {v1} do total.",
-                referencias=[
-                    MetricReference(
-                        id="v1",
-                        caminho_json="indicadores.por_categoria[0].principais[1].participacao_percentual",
-                        entidade="Posto Revendedor",
-                        formato="percentual",
-                    )
-                ],
-            )
-        ],
-    )
-    _, ok2, _, probs2 = _resolve_and_audit_findings(wrong_entity, payload)
-    assert ok2 is False
-    assert any("Consumidor Final" in p for p in probs2)
-
-    # Bloqueia número literal solto no texto sem referência ao JSON
-    stray_num = ExecutiveReportContent(
-        titulo_relatorio="Teste Chute",
-        descobertas=[
-            ExecutiveFindingItem(
-                titulo="Numero solto",
-                texto_template="O faturamento atingiu 999999 no periodo.",
-                referencias=[],
-            )
-        ],
-    )
-    _, ok3, missing3, _ = _resolve_and_audit_findings(stray_num, payload)
-    assert ok3 is False
-    assert missing3 == [999999.0]
-
-
-# ---------------------------------------------------------------------------
-# Regressões genéricas (sem nomes/rótulos de domínio nas regras; só estrutura dos dados)
-# ---------------------------------------------------------------------------
-def _two_cycle_df():
-    keys = []
-    for cyc in ("C1", "C2"):
-        keys += [f"{cyc}-11-x", f"{cyc}-12-y", f"{cyc}-01-z", f"{cyc}-02-w"]
-    real = {k: float(10 + n) for n, k in enumerate(keys)}
-    real["C2-11-x"] = real["C2-12-y"] = None  # ainda sem realizado no começo do ciclo 2
-    return pd.DataFrame(
-        {"P": keys, "Real": [real[k] for k in keys], "Ref": [0.0 if k.startswith("C1") else 70.0 for k in keys]}
-    )
-
-
-def _two_cycle_schema(order, zero_flag=False):
-    return SheetSchema(
-        metrica_principal="Real",
-        coluna_data_principal="P",
-        colunas=[
-            ColumnSchema(coluna="P", tipo="categorico", papel="periodo", confianca="alta", justificativa="p",
-                         ordem_periodos=[PeriodOrderItem(rotulo=l, ordem=i + 1) for i, l in enumerate(order)]),
-            ColumnSchema(coluna="Real", tipo="numerico", papel="quantidade", confianca="alta", justificativa="v"),
-            ColumnSchema(coluna="Ref", tipo="numerico", papel="quantidade", confianca="alta",
-                         justificativa="v", zero_e_ausente=zero_flag),
-        ],
-    )
-
-
-def test_validation_exposes_order_candidates_but_never_replaces_ai_order():
-    from schema_inference import validate_schema_against_data
-
-    df = _two_cycle_df()
-    ai_order = list(dict.fromkeys(df["P"]))
-    res = validate_schema_against_data(df, _two_cycle_schema(ai_order))
-    kept = [o.rotulo for o in sorted(res.schema_validado.colunas[0].ordem_periodos, key=lambda o: o.ordem)]
-    assert kept == ai_order                       # nada é sobrescrito em silêncio
-    cand = res.ordens_candidatas["P"]
-    assert cand["buracos"]["ia"] > cand["buracos"]["alfanumerica"] == 0
-    assert cand["melhor"] == "alfanumerica"
-    assert "P" in res.colunas_incertas            # exige decisão humana
-    assert any("zeros exatos" in a for a in res.alertas_validacao)  # alerta de zeros em bloco
-
-
-def test_zero_is_missing_only_when_confirmed_and_analyzer_flags_bad_order():
-    df = _two_cycle_df()
-    order = sorted(df["P"])
-    off = analyze_dataframe(df, _two_cycle_schema(order, zero_flag=False)).indicadores["serie_temporal"]
-    assert off["periodos"][0]["valor_comparativo"] == 0.0     # sem decisão do usuário, zero é zero
-    rep = analyze_dataframe(df, _two_cycle_schema(order, zero_flag=True))
-    on = rep.indicadores["serie_temporal"]
-    assert on["periodos"][0]["valor_comparativo"] is None and on["periodos"][-1]["valor_comparativo"] == 70.0
-    assert any(c.get("conversao") == "zeros_como_ausentes" for c in rep.conversoes)
-    assert on["ordem_suspeita"] is False and on["lacunas_internas"] == 0
-    bad = analyze_dataframe(df, _two_cycle_schema(list(dict.fromkeys(df["P"])))).indicadores["serie_temporal"]
-    assert bad["ordem_suspeita"] is True and bad["lacunas_internas"] > 0
-
-
-def test_chart_catalog_returns_distinct_charts_without_crashing():
-    from executive_report import build_report_charts
-
-    df = _two_cycle_df()
-    rep = analyze_dataframe(df, _two_cycle_schema(sorted(df["P"]), zero_flag=True))
-    charts = build_report_charts(rep)
-    assert 1 <= len(charts) <= 3 and len({t for t, _ in charts}) == len(charts)
-    assert all(png[:4] == b"\x89PNG" for _, png in charts)
 </file>
 
 <file path="analyzer.py">
@@ -2727,6 +2285,1438 @@ def analyze_dataframe(
     )
 </file>
 
+<file path="README.md">
+# Spreadsheet Intelligence 2
+
+Aplicação local em Streamlit para análise de planilhas corporativas (`.xlsx`, `.csv`) com foco em **versatilidade**, **zero heurísticas hardcoded de domínio**, **confirmação humana rigorosa antes dos cálculos** e **relatório executivo visual orientado ao perfil dos dados**.
+
+## Arquitetura em 5 Etapas
+
+1. **Ingestão Bruta & Triagem Estrutural (`data_processor.py`):**
+   - Remove automaticamente apenas linhas e colunas **100% vazias**.
+   - Permite escolher a linha de cabeçalho, excluir rodapés (`TOTAL`), ajustar separador/encoding de CSV e **nomear manualmente colunas `Unnamed:`** que contenham dados úteis antes da chamada à IA.
+2. **Inferência Semântica Leve (`schema_inference.py`):**
+   - Extrai amostra informativa (priorizando provas de formato decimal/milhar e datas > 12) e consulta a OpenAI (`store=False`, `gpt-5.4-mini` + Pydantic) em 1 única chamada.
+   - A IA é proibida de chutar formatos ambíguos (`confianca="incerta"`, `formato="neutro"`) e de assumir ordem cronológica pela ordem de aparição das linhas.
+   - Ordena rótulos categóricos de período (`ordem_periodos` por coluna), identifica acumulados (`YTD`, `Ano`, `Total`), avalia ordens candidatas por lacunas na série e sinaliza colunas com blocos inteiros de zeros exatos.
+3. **Portão Bloqueante de Confirmação (`app.py` + `check_schema_ready_for_analysis`):**
+   - Nenhum cálculo roda antes de você clicar em **Confirmar Esquema e Calcular**.
+   - Detecta formatos mistos (`BR` + `US` ou `DMY` + `MDY` na mesma coluna), permite escolher a ordem cronológica candidata com evidência objetiva de lacunas, confirmar quando `Zero = ausente` e revisar a regra de agregação de cada coluna (`Soma + Média` vs. `Apenas Média/Mediana`).
+4. **Motor Analítico & Dashboard (`analyzer.py`):**
+   - Nunca soma `percentual`, `preco` ou `metrica` (em KPIs, rankings ou séries temporais).
+   - Isola todas as irregularidades estruturais da planilha (nulos, duplicatas, erros de fórmula, unidades mistas) exclusivamente na aba de diagnóstico do Dashboard.
+5. **Relatório Executivo Visual & Catálogo de Gráficos (`executive_report.py` + `charts_catalog.py`):**
+   - Gera um **bloco único de 4 a 6 descobertas principais no topo da Página 1** usando templates com placeholders (`{v1}`, `{v2}`) interpolados deterministicamente do JSON, com formatação pt-BR e auditoria de entidade (`entidade` × `caminho_json`).
+   - Seleciona e renderiza automaticamente até **3 gráficos** (0 tokens) dentre 9 modelos disponíveis conforme o perfil estatístico dos dados (série temporal, realizados vs. comparativo, contribuição para variação, rankings, Pareto, composição temporal, matriz cruzada, dispersão e distribuição).
+
+## Instalação e Execução
+
+```powershell
+py -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+copy .env.example .env
+# Preencha OPENAI_API_KEY no arquivo .env
+
+pytest -v
+python check_api.py
+streamlit run app.py
+</file>
+
+<file path="schema_inference.py">
+"""Inferência semântica de esquema e ordenação temporal categórica via OpenAI + Pydantic.
+
+Princípios do spreadsheet-intelligence2:
+- Opera sobre a tabela já triada e nomeada pelo usuário na Etapa 1 (1 única chamada API).
+- Amostra inteligente prioriza valores decisivos (milhar+decimal, dias > 12, variantes de
+  pontuação) antes de completar com exemplos aleatórios e outliers estruturais.
+- A IA é proibida de "chutar" formatos ambíguos: se não houver prova inequívoca na
+  amostra, deve retornar `confianca='incerta'` e `formato='neutro'`.
+- Zero regex de idioma ou domínio para ordenar períodos: `ordem_periodos` é armazenada
+  por coluna (`ColumnSchema.ordem_periodos`), detectando rótulos omitidos ou duplicados.
+- O Python valida matematicamente 100% das linhas, detecta formatos mistos na mesma
+  coluna (BR + US ou DMY + MDY), nunca sobrescreve divergências silenciosamente e
+  expõe o gatekeeper `pronto_para_calculo`.
+"""
+from __future__ import annotations
+
+import json
+import math
+import os
+import random
+import re
+from collections import Counter
+from datetime import date, datetime
+from typing import Any, Literal
+
+import pandas as pd
+from dotenv import load_dotenv
+from openai import APIConnectionError, APIError, AuthenticationError, OpenAI, RateLimitError
+from pydantic import BaseModel, Field, ValidationError
+
+from data_processor import FORMULA_ERROR_PATTERN
+
+load_dotenv()
+
+MAX_CATEGORICAL_PERIOD_LABELS = 60
+
+# Adicione logo após MAX_CATEGORICAL_PERIOD_LABELS = 60 em schema_inference.py
+
+load_dotenv()
+
+MAX_CATEGORICAL_PERIOD_LABELS = 60
+
+MODEL_PRICING_PER_1M: dict[str, tuple[float, float, float]] = {
+    # (input, cached_input, output) em US$ por 1M tokens
+    "gpt-5.4-nano": (0.20, 0.020, 1.25),
+    "gpt-5.4-mini": (0.75, 0.075, 4.50),
+    "gpt-5.4": (2.50, 0.250, 15.00),
+}
+
+
+def extract_response_usage(response: Any, model: str) -> dict[str, Any]:
+    """Extrai contagem exata de tokens (entrada, cache, saída) e estima o custo em US$."""
+    usage = getattr(response, "usage", None)
+    raw_in = getattr(usage, "input_tokens", 0)
+    raw_out = getattr(usage, "output_tokens", 0)
+    in_tokens = int(raw_in) if isinstance(raw_in, (int, float)) else 0
+    out_tokens = int(raw_out) if isinstance(raw_out, (int, float)) else 0
+
+    in_details = getattr(usage, "input_tokens_details", None)
+    raw_cached = getattr(in_details, "cached_tokens", 0)
+    cached_tokens = int(raw_cached) if isinstance(raw_cached, (int, float)) else 0
+
+    out_details = getattr(usage, "output_tokens_details", None)
+    raw_reasoning = getattr(out_details, "reasoning_tokens", 0)
+    reasoning_tokens = int(raw_reasoning) if isinstance(raw_reasoning, (int, float)) else 0
+
+    in_price, cache_price, out_price = MODEL_PRICING_PER_1M.get(
+        model.strip(), MODEL_PRICING_PER_1M["gpt-5.4-mini"]
+    )
+    uncached_in = max(0, in_tokens - cached_tokens)
+    cost_usd = (
+        uncached_in * in_price
+        + cached_tokens * cache_price
+        + out_tokens * out_price
+    ) / 1_000_000
+
+    return {
+        "modelo": model.strip(),
+        "input_tokens": in_tokens,
+        "cached_tokens": cached_tokens,
+        "output_tokens": out_tokens,
+        "reasoning_tokens": reasoning_tokens,
+        "cost_usd": cost_usd,
+    }
+
+ColumnType = Literal[
+    "numerico",
+    "data",
+    "categorico",
+    "identificador",
+    "texto",
+    "booleano",
+    "vazio",
+]
+ColumnRole = Literal[
+    "valor",
+    "preco",
+    "quantidade",
+    "percentual",
+    "metrica",
+    "periodo",
+]
+NumberFormat = Literal["BR", "US", "neutro"]
+DateFormat = Literal["DMY", "MDY", "ISO", "neutro"]
+ConfidenceLevel = Literal["alta", "media", "baixa", "incerta"]
+HighCardinalitySortMode = Literal["natural", "aparicao"]
+
+
+class SchemaInferenceError(Exception):
+    """Erro ao inferir ou validar o esquema da planilha."""
+
+
+class PeriodOrderItem(BaseModel):
+    rotulo: str = Field(description="Texto exato do rótulo de período encontrado na coluna.")
+    ordem: int = Field(description="Posição cronológica 1-based (1 = período mais antigo).")
+    eh_agregado: bool = Field(
+        default=False,
+        description=(
+            "True se o rótulo representar um acumulado/totalizador (ex.: 'YTD', 'Ano 2026', "
+            "'Total Geral') que não deve ser plotado como um período individual na evolução."
+        ),
+    )
+
+
+class ColumnSchema(BaseModel):
+    coluna: str = Field(description="Nome exato da coluna na tabela triada.")
+    tipo: ColumnType = Field(
+        description=(
+            "Tipo semântico: 'numerico' (métricas calculáveis), 'data' (datas de calendário), "
+            "'categorico' (dimensões de agrupamento ou períodos textuais), 'identificador' "
+            "(IDs, CPFs, CEPs, códigos de pedido/documento que NUNCA são somados), "
+            "'texto' (descrições livres), 'booleano' ou 'vazio'."
+        )
+    )
+    papel: ColumnRole | None = Field(
+        default=None,
+        description=(
+            "Papel de negócio: quando tipo='numerico', use 'valor' ou 'quantidade' (somáveis), "
+            "ou 'preco', 'percentual', 'metrica' (apenas média/mediana, NUNCA somam). "
+            "Quando tipo='categorico', use 'periodo' se representar eixo temporal (ex.: Safra-Mês, Trimestre). "
+            "Caso contrário, null."
+        ),
+    )
+    formato_numero: NumberFormat = Field(
+        default="neutro",
+        description=(
+            "'BR' APENAS se houver evidência clara na amostra (ex.: 1.250,50 ou vírgula decimal 50,25); "
+            "'US' APENAS se houver evidência clara (ex.: 1,250.50 ou ponto decimal 50.25); "
+            "'neutro' para números puros sem pontuação, colunas não numéricas ou casos ambíguos (ex.: 1,250)."
+        ),
+    )
+    formato_data: DateFormat = Field(
+        default="neutro",
+        description=(
+            "'DMY' APENAS se houver evidência inequívoca na amostra (dia > 12 no 1º bloco, ex.: 25/03/2026); "
+            "'MDY' APENAS se houver evidência inequívoca (dia > 12 no 2º bloco, ex.: 03/25/2026); "
+            "'ISO' para ano-mês-dia (2026-03-25); "
+            "'neutro' se todas as datas da amostra tiverem ambos os blocos <= 12 ou para não-datas."
+        ),
+    )
+    confianca: ConfidenceLevel = Field(
+        description="Nível de certeza: 'alta', 'media', 'baixa' ou 'incerta'."
+    )
+    justificativa: str = Field(
+        default="",
+        description="Preencha (1 frase curta) APENAS se confianca != 'alta'; caso contrário retorne ''.",
+    )
+    ordem_periodos: list[PeriodOrderItem] = Field(
+        default_factory=list,
+        description=(
+            "Preencha quando tipo='categorico' e papel='periodo' e `valores_unicos_ordenacao` "
+            "estiver presente: inclua TODOS os rótulos únicos exatos ordenados cronologicamente "
+            "(ordem=1, 2, ...) e marque `eh_agregado=True` para acumulados/totais (YTD, Ano, Total). "
+            "Para as demais colunas, retorne lista vazia []."
+        ),
+    )
+    zero_e_ausente: bool = Field(
+        default=False,
+        description=(
+            "Apenas para tipo='numerico': True SOMENTE se a semântica da coluna indicar que o zero "
+            "exato significa 'dado não lançado/não aplicável' (e não um zero real). "
+            "Quantidades, vendas e saldos que podem ser zero de verdade são False. Na dúvida, False."
+        ),
+    )
+    ordenacao_alta_cardinalidade: HighCardinalitySortMode = Field(
+        default="natural",
+        description="Regra de ordenação caso tipo='categorico' + papel='periodo' ultrapasse 60 rótulos.",
+    )
+
+
+class SheetSchema(BaseModel):
+    metrica_principal: str | None = Field(
+        default=None,
+        description="Nome da coluna numérica principal para KPIs e gráficos, ou null.",
+    )
+    coluna_data_principal: str | None = Field(
+        default=None,
+        description="Nome da coluna temporal principal (tipo='data' ou tipo='categorico' com papel='periodo'), ou null.",
+    )
+    colunas: list[ColumnSchema]
+
+
+class SchemaValidationResult(BaseModel):
+    schema_validado: SheetSchema
+    alertas_validacao: list[str]
+    colunas_incertas: list[str]
+    avisos_unidades_mistas: list[str]
+    ordens_candidatas: dict[str, dict[str, Any]] = Field(default_factory=dict)
+
+    @property
+    def pronto_para_calculo(self) -> bool:
+        """Gatekeeper: True somente quando nenhuma coluna ativa de cálculo/tempo está ambígua."""
+        ok, _ = check_schema_ready_for_analysis(self.schema_validado)
+        return ok
+
+
+SYSTEM_PROMPT = """Você é um especialista em modelagem de dados corporativos e BI.
+Receba a amostra de uma tabela (já com cabeçalhos e nomes definidos pelo usuário) e retorne seu esquema semântico.
+
+Regras estritas:
+1. Classifique cada coluna pelo seu significado real de negócio (mesmo com siglas como VL_LIQ, QTD_EMB, NR_DOC, DT_EMISS, CEP, IBGE):
+   - Códigos, matrículas, CEPs, NFs, IDs e números de documento são `identificador` (NUNCA `numerico`).
+   - Preços unitários e tarifas têm `papel='preco'` (não devem ser somados como total).
+   - Receitas, custos, saldos, faturamento e descontos têm `papel='valor'`.
+   - Quantidades físicas, volumes e estoque têm `papel='quantidade'`.
+   - Taxas, margens e proporções têm `papel='percentual'`.
+   - Colunas numéricas que contêm textos ocasionais como 'Grátis' ou 'A combinar' ainda são `tipo='numerico'`.
+2. Proibição de chutes em formatos ambíguos:
+   - NUNCA adivinhe BR vs. US ou DMY vs. MDY quando a amostra não trouxer prova inequívoca.
+   - Para datas com barra/traço, só escolha 'DMY' se houver algum valor com 1º bloco > 12 (ex.: 25/03/2026) ou 'MDY' se houver 2º bloco > 12 (ex.: 03/25/2026). Se todos os exemplos tiverem dia e mês <= 12 (ex.: 04/05/2026), retorne `formato_data='neutro'` e `confianca='incerta'`.
+   - Para números, só escolha 'BR' ou 'US' quando houver combinação clara de milhar + decimal (ex.: 1.250,50 vs 1,250.50) ou decimal inequívoco. Se os exemplos forem apenas como '1,250' ou '1.250' (3 dígitos após um único separador), retorne `formato_numero='neutro'` e `confianca='incerta'`. Para inteiros/decimais puros sem pontuação ambígua, use `formato_numero='neutro'`.
+   - Para colunas que não sejam 'numerico', 'data' ou 'categorico'+'periodo', mantenha `formato_numero='neutro'` e `formato_data='neutro'`.
+3. Eixo temporal e ordenação semântica:
+   - Datas reais de calendário são `tipo='data'`.
+   - Períodos textuais ou fiscais (ex.: '25/26-01-MARÇO', 'Q1/26', 'Jan/26', '2025') são `tipo='categorico'` com `papel='periodo'`.
+   - A ORDEM DE APARIÇÃO DAS LINHAS NÃO É PROVA CRONOLÓGICA. Se os rótulos trouxerem numeração de sequência explícita (ou a coluna indicar ordenação/sequência), essa numeração prevalece sobre a ordem dos nomes de mês e sobre a ordem de aparição. Se houver dois critérios plausíveis, escolha o apoiado pela numeração e deixe `confianca='media'`.
+   - Para TODA coluna `categorico` + `periodo` que possuir `valores_unicos_ordenacao`, preencha `ordem_periodos` dentro da própria coluna com TODOS os rótulos exatos em ordem cronológica (1..N) e marque `eh_agregado=True` em totalizadores/acumulados ('YTD', 'Ano', 'Total')."""
+
+
+# ---------------------------------------------------------------------------
+# Regexes de validação matemática e amostragem inteligente
+# ---------------------------------------------------------------------------
+_SLASH_DATE_RE = re.compile(r"^(\d{1,2})[-/.](\d{1,2})[-/.](\d{2,4})(?:\s+.*)?$")
+_ISO_DATE_RE = re.compile(r"^\d{4}[-/.]\d{1,2}[-/.]\d{1,2}(?:\s+.*)?$")
+_BR_THOUSANDS_RE = re.compile(
+    r"^[+-]?(?:R\$\s*)?\d{1,3}(?:\.\d{3})+(?:,\d+)?%?$", re.IGNORECASE
+)
+_US_THOUSANDS_DEC_RE = re.compile(
+    r"^[+-]?(?:\$\s*)?\d{1,3}(?:,\d{3})+\.\d+%?$", re.IGNORECASE
+)
+_US_MULTI_THOUSANDS_RE = re.compile(
+    r"^[+-]?(?:\$\s*)?\d{1,3}(?:,\d{3}){2,}%?$", re.IGNORECASE
+)
+_COMMA_DEC_RE = re.compile(
+    r"^[+-]?(?:R\$\s*)?\d+,(?:\d{1,2}|\d{4,})%?$", re.IGNORECASE
+)
+_DOT_DEC_RE = re.compile(
+    r"^[+-]?(?:\$\s*)?\d+\.(?:\d{1,2}|\d{4,})%?$", re.IGNORECASE
+)
+_AMBIGUOUS_SEP_RE = re.compile(
+    r"^[+-]?(?:R\$\s*|\$\s*)?\d{1,3}[.,]\d{3}%?$", re.IGNORECASE
+)
+_PURE_NUMBER_RE = re.compile(r"^[+-]?\d+$")
+_MIXED_UNIT_RE = re.compile(r"^[+-]?\d+(?:[.,]\d+)?\s*([a-zA-ZÀ-ÿ]+)$")
+
+
+def _serialize_cell_preview(value: Any, max_len: int = 60) -> Any:
+    if value is None or (isinstance(value, float) and math.isnan(value)):
+        return None
+    if isinstance(value, (pd.Timestamp, datetime, date)):
+        return value.isoformat()
+    if isinstance(value, (int, float, bool)):
+        return value
+    text = str(value).strip()
+    return text[:max_len] + "…" if len(text) > max_len else text
+
+
+def _shape_signature(value: Any) -> str:
+    """Assinatura estrutural que diferencia padrões numéricos e de data na amostragem."""
+    if isinstance(value, bool):
+        return "bool"
+    if isinstance(value, (int, float)):
+        return "num"
+    if isinstance(value, (datetime, date, pd.Timestamp)):
+        return "date"
+    text = str(value).strip()
+    if FORMULA_ERROR_PATTERN.fullmatch(text):
+        return "formula_error"
+    if _ISO_DATE_RE.match(text):
+        return "date_iso"
+    m_date = _SLASH_DATE_RE.match(text)
+    if m_date:
+        p1, p2 = int(m_date.group(1)), int(m_date.group(2))
+        if p1 > 12:
+            return "date_dmy_proven"
+        if p2 > 12:
+            return "date_mdy_proven"
+        return "date_ambiguous"
+    if _BR_THOUSANDS_RE.fullmatch(text) or _COMMA_DEC_RE.fullmatch(text):
+        return "num_br"
+    if (
+        _US_THOUSANDS_DEC_RE.fullmatch(text)
+        or _US_MULTI_THOUSANDS_RE.fullmatch(text)
+        or _DOT_DEC_RE.fullmatch(text)
+    ):
+        return "num_us"
+    if _AMBIGUOUS_SEP_RE.fullmatch(text):
+        return "num_ambiguous_sep"
+    if _PURE_NUMBER_RE.fullmatch(text):
+        return "num_pure"
+    return "text"
+
+
+def _select_informative_examples(non_null: list[Any], rng: random.Random, limit: int = 5) -> list[Any]:
+    """Prioriza exemplos decisivos (provas de formato e variantes) antes de completar aleatoriamente."""
+    if len(non_null) <= limit:
+        return [_serialize_cell_preview(v) for v in non_null]
+
+    priority_sigs = (
+        "date_dmy_proven",
+        "date_mdy_proven",
+        "date_iso",
+        "num_br",
+        "num_us",
+        "num_ambiguous_sep",
+    )
+    chosen_indices: list[int] = []
+    seen_values: set[str] = set()
+
+    # 1. Garante ao menos 1 representante de cada assinatura decisiva presente na coluna
+    for target_sig in priority_sigs:
+        for idx, val in enumerate(non_null):
+            if idx in chosen_indices:
+                continue
+            if _shape_signature(val) == target_sig:
+                key = str(val).strip()
+                if key not in seen_values:
+                    seen_values.add(key)
+                    chosen_indices.append(idx)
+                    break
+        if len(chosen_indices) >= limit:
+            break
+
+    # 2. Completa com amostra aleatória dos demais registros
+    remaining_indices = [i for i in range(len(non_null)) if i not in chosen_indices]
+    if remaining_indices and len(chosen_indices) < limit:
+        extra = rng.sample(remaining_indices, min(limit - len(chosen_indices), len(remaining_indices)))
+        chosen_indices.extend(extra)
+
+    return [_serialize_cell_preview(non_null[i]) for i in chosen_indices[:limit]]
+
+
+def build_schema_sample(
+    table: pd.DataFrame,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Extrai amostra mínima e informativa da tabela triada pelo usuário para envio à OpenAI."""
+    rng = random.Random(seed)
+    columns_sample = []
+
+    for position in range(table.shape[1]):
+        col_name = str(table.columns[position])
+        series = table.iloc[:, position]
+        non_null = [
+            v
+            for v in series.tolist()
+            if v is not None
+            and not (isinstance(v, float) and math.isnan(v))
+            and str(v).strip() != ""
+        ]
+        total = len(series)
+        null_pct = round((total - len(non_null)) / total * 100, 1) if total else 100.0
+        unique_strings = list(dict.fromkeys(str(v).strip() for v in non_null))
+        distinct = len(unique_strings)
+
+        examples = _select_informative_examples(non_null, rng=rng, limit=5)
+
+        outliers: list[Any] = []
+        if non_null:
+            signatures = [_shape_signature(v) for v in non_null]
+            majority_sig, _ = Counter(signatures).most_common(1)[0]
+            seen_outliers: set[str] = set()
+            for val, sig in zip(non_null, signatures):
+                if sig != majority_sig:
+                    preview = _serialize_cell_preview(val)
+                    key = str(preview)
+                    if key not in seen_outliers:
+                        seen_outliers.add(key)
+                        outliers.append(preview)
+                    if len(outliers) >= 3:
+                        break
+
+        col_entry: dict[str, Any] = {
+            "coluna": col_name,
+            "percentual_nulos": null_pct,
+            "distintos": distinct,
+            "exemplos_aleatorios": examples,
+        }
+        if outliers:
+            col_entry["exemplos_fora_do_padrao"] = outliers
+
+        has_alpha = any(any(ch.isalpha() for ch in s) for s in unique_strings)
+        is_small_pure_int = distinct <= 12 and all(s.isdigit() for s in unique_strings)
+        if 1 <= distinct <= MAX_CATEGORICAL_PERIOD_LABELS and (has_alpha or is_small_pure_int):
+            col_entry["valores_unicos_ordenacao"] = unique_strings
+
+        columns_sample.append(col_entry)
+
+    return {
+        "total_registros": len(table),
+        "total_colunas": table.shape[1],
+        "colunas": columns_sample,
+    }
+
+
+def _call_openai_schema(
+    sample_payload: dict[str, Any],
+    client: Any,
+    model: str,
+    usage_sink: dict[str, Any] | None = None,
+) -> SheetSchema:
+    user_prompt = (
+        "Analise a amostra desta tabela e retorne o esquema semântico completo:\n"
+        + json.dumps(sample_payload, ensure_ascii=False, separators=(",", ":"))
+    )
+    try:
+        response = client.responses.parse(
+            model=model,
+            instructions=SYSTEM_PROMPT,
+            input=user_prompt,
+            text_format=SheetSchema,
+            reasoning={"effort": "none"},
+            max_output_tokens=4096,
+            prompt_cache_key="si2_schema_v1",
+            store=False,
+        )
+    except AuthenticationError as exc:
+        raise SchemaInferenceError(
+            "Chave da API OpenAI inválida ou expirada. Verifique OPENAI_API_KEY no .env."
+        ) from exc
+    except RateLimitError as exc:
+        raise SchemaInferenceError(
+            "Limite de requisições ou créditos da OpenAI atingido. Verifique seu saldo em Billing."
+        ) from exc
+    except APIConnectionError as exc:
+        raise SchemaInferenceError(
+            "Não foi possível conectar à API da OpenAI. Verifique sua conexão com a internet."
+        ) from exc
+    except APIError as exc:
+        raise SchemaInferenceError(f"Erro na API da OpenAI: {exc}") from exc
+    except ValidationError as exc:
+        raise SchemaInferenceError(
+            "A resposta do modelo veio incompleta ou inválida ao montar o esquema. Tente novamente."
+        ) from exc
+
+    if usage_sink is not None:
+        usage_sink.update(extract_response_usage(response, model))
+
+    parsed = getattr(response, "output_parsed", None)
+    if parsed is None:
+        raise SchemaInferenceError(
+            "A IA não retornou um esquema estruturado válido (possível recusa ou resposta incompleta)."
+        )
+    return parsed
+
+
+def infer_sheet_schema(
+    table: pd.DataFrame,
+    client: Any | None = None,
+    model: str | None = None,
+    api_key: str | None = None,
+    usage_sink: dict[str, Any] | None = None,
+) -> tuple[SheetSchema, dict[str, Any]]:
+    """Executa a inferência semântica em 1 única chamada sobre a tabela triada."""
+    resolved_model = (
+        model
+        or os.getenv("OPENAI_SCHEMA_MODEL")
+        or os.getenv("OPENAI_MODEL", "gpt-5.4-nano")
+    ).strip()
+    if client is None:
+        resolved_key = (api_key or os.getenv("OPENAI_API_KEY", "")).strip()
+        if not resolved_key or resolved_key == "cole_sua_chave_localmente":
+            raise SchemaInferenceError(
+                "OPENAI_API_KEY não configurada. Adicione sua chave no .env ou na barra lateral."
+            )
+        client = OpenAI(api_key=resolved_key)
+
+    sample = build_schema_sample(table)
+    schema = _call_openai_schema(
+        sample, client=client, model=resolved_model, usage_sink=usage_sink
+    )
+
+    actual_cols = [str(c) for c in table.columns]
+    inferred_by_name = {c.coluna: c for c in schema.colunas}
+
+    aligned_columns: list[ColumnSchema] = []
+    for idx, col_name in enumerate(actual_cols):
+        if col_name in inferred_by_name:
+            item = inferred_by_name[col_name]
+            if not item.justificativa:
+                item = item.model_copy(update={"justificativa": "Classificado pela IA."})
+            aligned_columns.append(item)
+        elif idx < len(schema.colunas):
+            aligned_columns.append(
+                schema.colunas[idx].model_copy(update={"coluna": col_name})
+            )
+        else:
+            aligned_columns.append(
+                ColumnSchema(
+                    coluna=col_name,
+                    tipo="texto",
+                    confianca="incerta",
+                    justificativa="Coluna não retornada pela IA; revise manualmente.",
+                )
+            )
+    schema.colunas = aligned_columns
+    return schema, sample
+
+
+# ---------------------------------------------------------------------------
+# Validação Matemática & Gatekeeper (Python prova 100% dos registros)
+# ---------------------------------------------------------------------------
+def inspect_date_series_evidence(series: pd.Series) -> dict[str, bool]:
+    """Analisa evidência objetiva de formato de data em 100% das linhas."""
+    has_slash_dates = False
+    has_iso_dates = False
+    has_first_gt_12 = False
+    has_second_gt_12 = False
+
+    for val in series.dropna():
+        if isinstance(val, str):
+            text = val.strip()
+            if not text:
+                continue
+            if _ISO_DATE_RE.match(text):
+                has_iso_dates = True
+                continue
+            m = _SLASH_DATE_RE.match(text)
+            if m:
+                has_slash_dates = True
+                p1, p2 = int(m.group(1)), int(m.group(2))
+                if p1 > 12:
+                    has_first_gt_12 = True
+                if p2 > 12:
+                    has_second_gt_12 = True
+
+    return {
+        "has_slash_dates": has_slash_dates,
+        "has_iso_dates": has_iso_dates,
+        "has_first_gt_12": has_first_gt_12,
+        "has_second_gt_12": has_second_gt_12,
+    }
+
+
+def inspect_numeric_series_evidence(series: pd.Series) -> dict[str, bool]:
+    """Analisa evidência objetiva de localidade numérica BR vs. US em 100% das linhas."""
+    texts = [v.strip() for v in series.dropna() if isinstance(v, str) and v.strip()]
+    has_br = any(
+        _BR_THOUSANDS_RE.fullmatch(t) or _COMMA_DEC_RE.fullmatch(t) for t in texts
+    )
+    has_us = any(
+        _US_THOUSANDS_DEC_RE.fullmatch(t)
+        or _US_MULTI_THOUSANDS_RE.fullmatch(t)
+        or _DOT_DEC_RE.fullmatch(t)
+        for t in texts
+    )
+    has_ambiguous_sep = any(_AMBIGUOUS_SEP_RE.fullmatch(t) for t in texts)
+    return {
+        "has_br": has_br,
+        "has_us": has_us,
+        "has_ambiguous_sep": has_ambiguous_sep,
+    }
+
+
+def _validate_date_column(series: pd.Series, col_schema: ColumnSchema) -> str | None:
+    """Valida datas sem autocorreção silenciosa de divergências."""
+    ev = inspect_date_series_evidence(series)
+
+    # 1. Formato misto DMY + MDY na mesma coluna
+    if ev["has_first_gt_12"] and ev["has_second_gt_12"]:
+        col_schema.confianca = "incerta"
+        return (
+            f"Coluna '{col_schema.coluna}': formato de data misto detectado na mesma coluna "
+            "(coexistem datas com dia > 12 no 1º e no 2º campo). Confirme como tratar."
+        )
+
+    if not ev["has_slash_dates"]:
+        if ev["has_iso_dates"] and col_schema.formato_data == "neutro":
+            col_schema.formato_data = "ISO"
+        return None
+
+    # 2. Divergência entre o que a IA disse e a prova matemática -> nunca sobrescrever silenciosamente
+    if ev["has_first_gt_12"] and not ev["has_second_gt_12"]:
+        if col_schema.formato_data in ("MDY", "ISO"):
+            col_schema.confianca = "incerta"
+            return (
+                f"Coluna '{col_schema.coluna}': a IA sugeriu {col_schema.formato_data}, mas os dados "
+                "contêm valores > 12 no 1º campo (padrão DMY). Confirme o formato antes de calcular."
+            )
+        if col_schema.formato_data == "neutro":
+            col_schema.formato_data = "DMY"
+            if col_schema.confianca == "incerta":
+                col_schema.confianca = "alta"
+        return None
+
+    if ev["has_second_gt_12"] and not ev["has_first_gt_12"]:
+        if col_schema.formato_data in ("DMY", "ISO"):
+            col_schema.confianca = "incerta"
+            return (
+                f"Coluna '{col_schema.coluna}': a IA sugeriu {col_schema.formato_data}, mas os dados "
+                "contêm valores > 12 no 2º campo (padrão MDY). Confirme o formato antes de calcular."
+            )
+        if col_schema.formato_data == "neutro":
+            col_schema.formato_data = "MDY"
+            if col_schema.confianca == "incerta":
+                col_schema.confianca = "alta"
+        return None
+
+    # 3. Todas as datas têm dia e mês <= 12 -> ambiguidade real, exige confirmação humana
+    col_schema.confianca = "incerta"
+    return (
+        f"Coluna '{col_schema.coluna}': todas as datas possuem dia e mês ≤ 12. "
+        "Escolha explicitamente DMY (dia/mês) ou MDY (mês/dia) antes de calcular."
+    )
+
+
+def _validate_numeric_column(series: pd.Series, col_schema: ColumnSchema) -> str | None:
+    """Valida localidade numérica sem autocorreção silenciosa de divergências."""
+    ev = inspect_numeric_series_evidence(series)
+
+    # 1. Formato misto BR + US na mesma coluna
+    if ev["has_br"] and ev["has_us"]:
+        col_schema.confianca = "incerta"
+        return (
+            f"Coluna '{col_schema.coluna}': formato numérico misto detectado na mesma coluna "
+            "(valores em padrão BR e US coexistem). Confirme qual padrão aplicar."
+        )
+
+    # 2. Prova inequívoca de BR
+    if ev["has_br"]:
+        if col_schema.formato_numero == "US":
+            col_schema.confianca = "incerta"
+            return (
+                f"Coluna '{col_schema.coluna}': a IA sugeriu formato US, mas os valores "
+                "seguem o padrão brasileiro (vírgula decimal). Confirme antes de calcular."
+            )
+        if col_schema.formato_numero == "neutro":
+            col_schema.formato_numero = "BR"
+            if col_schema.confianca == "incerta":
+                col_schema.confianca = "alta"
+        return None
+
+    # 3. Prova inequívoca de US
+    if ev["has_us"]:
+        if col_schema.formato_numero == "BR":
+            col_schema.confianca = "incerta"
+            return (
+                f"Coluna '{col_schema.coluna}': a IA sugeriu formato BR, mas os valores "
+                "seguem o padrão americano (ponto decimal / vírgula milhar). Confirme antes de calcular."
+            )
+        if col_schema.formato_numero == "neutro":
+            col_schema.formato_numero = "US"
+            if col_schema.confianca == "incerta":
+                col_schema.confianca = "alta"
+        return None
+
+    # 4. Separador único ambíguo (ex.: '1,250' ou '1.250' sem decimais) -> não aceita 'neutro'
+    if ev["has_ambiguous_sep"]:
+        col_schema.confianca = "incerta"
+        return (
+            f"Coluna '{col_schema.coluna}': valores como '1,250' ou '1.250' sem decimais "
+            "explícitos são ambíguos entre milhar e decimal. Escolha BR ou US antes de calcular."
+        )
+
+    # 5. Apenas números puros sem pontuação ambígua -> 'neutro' é matematicamente exato
+    return None
+
+
+def _detect_mixed_units(series: pd.Series, column_name: str) -> str | None:
+    """Detecta colunas com unidades mistas anexadas aos números (ex.: '500g' e '1.2kg')."""
+    units: set[str] = set()
+    matched = 0
+    non_null = [v.strip() for v in series.dropna() if isinstance(v, str) and v.strip()]
+    if len(non_null) < 2:
+        return None
+    for text in non_null:
+        m = _MIXED_UNIT_RE.fullmatch(text)
+        if m:
+            matched += 1
+            units.add(m.group(1).lower())
+    if matched >= 2 and len(units) > 1:
+        ordered = ", ".join(sorted(units))
+        return (
+            f"Coluna '{column_name}' contém unidades mistas ({ordered}). "
+            "O sistema não converte unidades automaticamente."
+        )
+    return None
+
+
+def _sync_categorical_period_order(
+    table: pd.DataFrame,
+    col_schema: ColumnSchema,
+) -> str | None:
+    """Valida e reconcilia `ordem_periodos` por coluna, acusando duplicatas ou omissões da IA."""
+    series = table[col_schema.coluna]
+    if isinstance(series, pd.DataFrame):
+        series = series.iloc[:, 0]
+
+    unique_labels = list(
+        dict.fromkeys(
+            str(v).strip()
+            for v in series.dropna().tolist()
+            if str(v).strip() != ""
+        )
+    )
+    if len(unique_labels) > MAX_CATEGORICAL_PERIOD_LABELS:
+        col_schema.ordem_periodos = []
+        col_schema.confianca = "incerta"
+        return (
+            f"Coluna '{col_schema.coluna}' possui {len(unique_labels)} períodos distintos "
+            f"(acima do teto de {MAX_CATEGORICAL_PERIOD_LABELS} para ordenação via IA). "
+            "Altere o Tipo para 'data' ou escolha a regra de ordenação (Natural/Aparição)."
+        )
+
+    seen_in_ai: set[str] = set()
+    duplicate_labels: list[str] = []
+    existing_order: dict[str, PeriodOrderItem] = {}
+
+    for item in col_schema.ordem_periodos:
+        if item.rotulo in seen_in_ai:
+            if item.rotulo not in duplicate_labels:
+                duplicate_labels.append(item.rotulo)
+        else:
+            seen_in_ai.add(item.rotulo)
+            existing_order[item.rotulo] = item
+
+    reconciled: list[PeriodOrderItem] = []
+    unmapped_labels: list[str] = []
+    next_rank = max((item.ordem for item in existing_order.values()), default=0) + 1
+
+    for label in unique_labels:
+        if label in existing_order:
+            reconciled.append(existing_order[label])
+        else:
+            unmapped_labels.append(label)
+            reconciled.append(
+                PeriodOrderItem(rotulo=label, ordem=next_rank, eh_agregado=False)
+            )
+            next_rank += 1
+
+    reconciled.sort(key=lambda item: item.ordem)
+    for idx, item in enumerate(reconciled, start=1):
+        item.ordem = idx
+
+    col_schema.ordem_periodos = reconciled
+
+    issues: list[str] = []
+    if duplicate_labels:
+        issues.append(
+            f"rótulos duplicados retornados pela IA ({', '.join(duplicate_labels)})"
+        )
+    if unmapped_labels:
+        issues.append(
+            f"rótulos não mapeados pela IA ({', '.join(unmapped_labels[:5])})"
+        )
+
+    if issues:
+        col_schema.confianca = "incerta"
+        return (
+            f"Coluna '{col_schema.coluna}': "
+            + " e ".join(issues)
+            + ". Revise a ordem cronológica dos períodos abaixo."
+        )
+    return None
+
+
+def _natural_key(text: str) -> list[Any]:
+    """Ordenação alfanumérica neutra (números comparados como números). É só UM candidato."""
+    parts = re.split(r"(\d+)", str(text))
+    return [int(p) if p.isdigit() else p.lower() for p in parts]
+
+
+def _first_numeric_metric(table: pd.DataFrame, schema: SheetSchema, exclude: str) -> pd.Series | None:
+    names = [schema.metrica_principal] if schema.metrica_principal else []
+    names += [c.coluna for c in schema.colunas if c.tipo == "numerico"]
+    for name in names:
+        if name and name != exclude and name in table.columns:
+            nums = pd.to_numeric(table[name], errors="coerce")
+            if nums.notna().any():
+                return nums
+    return None
+
+
+def _gap_count(order: list[str], has_data: dict[str, bool]) -> int:
+    flags = [has_data.get(lbl, False) for lbl in order]
+    idx = [i for i, f in enumerate(flags) if f]
+    return 0 if len(idx) < 2 else sum(1 for f in flags[idx[0] : idx[-1] + 1] if not f)
+
+
+def _period_order_candidates(
+    table: pd.DataFrame, col_schema: ColumnSchema, schema: SheetSchema
+) -> dict[str, Any] | None:
+    """Gera ordens candidatas NEUTRAS (IA, alfanumérica, aparição) e mede quantos buracos cada uma
+    cria na série da métrica. Não decide nada: devolve evidência para o usuário confirmar."""
+    series = table[col_schema.coluna]
+    if isinstance(series, pd.DataFrame):
+        series = series.iloc[:, 0]
+    labels_all = series.astype(str).str.strip()
+    appearance = list(dict.fromkeys(l for l in labels_all if l and l.lower() != "nan"))
+    active_ai = [
+        it.rotulo
+        for it in sorted(col_schema.ordem_periodos, key=lambda i: i.ordem)
+        if not it.eh_agregado and it.rotulo in set(appearance)
+    ]
+    if len(active_ai) < 3:
+        return None
+    nums = _first_numeric_metric(table, schema, col_schema.coluna)
+    if nums is None:
+        return None
+    has_data = {str(k): bool(v) for k, v in (nums.fillna(0) != 0).groupby(labels_all).any().items()}
+    cands = {
+        "ia": active_ai,
+        "alfanumerica": sorted(active_ai, key=_natural_key),
+        "aparicao": [l for l in appearance if l in set(active_ai)],
+    }
+    gaps = {k: _gap_count(v, has_data) for k, v in cands.items()}
+    best = min(gaps, key=lambda k: gaps[k])
+    return {"candidatas": cands, "buracos": gaps, "melhor": best if gaps[best] < gaps["ia"] else "ia"}
+
+
+def _zero_block_alerts(table: pd.DataFrame, schema: SheetSchema) -> list[str]:
+    """Colunas numéricas com períodos INTEIROS de zeros exatos enquanto têm valores em outros
+    períodos: sinal genérico de 'dado não lançado'. Só avisa; quem decide é a IA/usuário."""
+    period_cols = [c.coluna for c in schema.colunas if c.tipo == "categorico" and c.papel == "periodo"]
+    if schema.coluna_data_principal in period_cols:
+        period_cols = [schema.coluna_data_principal]
+    if not period_cols or period_cols[0] not in table.columns:
+        return []
+    labels = table[period_cols[0]]
+    if isinstance(labels, pd.DataFrame):
+        labels = labels.iloc[:, 0]
+    labels = labels.astype(str).str.strip()
+    alerts = []
+    for c in schema.colunas:
+        if c.tipo != "numerico" or c.zero_e_ausente or c.coluna not in table.columns:
+            continue
+        nums = pd.to_numeric(table[c.coluna], errors="coerce")
+        if nums.notna().sum() == 0 or not (nums.fillna(0) != 0).any():
+            continue
+        per = nums.groupby(labels).agg(lambda s: bool(s.notna().any() and (s.fillna(0) == 0).all()))
+        zeros = [str(k) for k, v in per.items() if v]
+        if zeros:
+            alerts.append(
+                f"Coluna '{c.coluna}': {len(zeros)} período(s) com 100% de zeros exatos "
+                f"(ex.: {', '.join(zeros[:2])}) enquanto há valores em outros. Se zero aqui significa "
+                "'sem dado' e não zero real, marque 'Zero = ausente' na tabela."
+            )
+    return alerts
+
+
+def validate_schema_against_data(
+    table: pd.DataFrame,
+    schema: SheetSchema,
+) -> SchemaValidationResult:
+    """Valida o esquema inferido contra 100% dos registros reais da tabela."""
+    validated = schema.model_copy(deep=True)
+    alerts: list[str] = []
+    mixed_units: list[str] = []
+    order_candidates: dict[str, dict[str, Any]] = {}
+
+    for col_schema in validated.colunas:
+        if col_schema.coluna not in table.columns:
+            continue
+        series = table[col_schema.coluna]
+        if isinstance(series, pd.DataFrame):
+            series = series.iloc[:, 0]
+
+        # Normaliza campos de formato para colunas que não participam de cálculos/tempo (UX limpa)
+        is_period_cat = col_schema.tipo == "categorico" and col_schema.papel == "periodo"
+        if col_schema.tipo != "numerico" and not is_period_cat:
+            col_schema.papel = None
+        elif col_schema.tipo == "numerico" and col_schema.papel is None:
+            col_schema.papel = "metrica"
+
+        if col_schema.tipo != "numerico":
+            col_schema.formato_numero = "neutro"
+        if col_schema.tipo != "data":
+            col_schema.formato_data = "neutro"
+        if not is_period_cat:
+            col_schema.ordem_periodos = []
+
+        if col_schema.tipo == "data":
+            msg = _validate_date_column(series, col_schema)
+            if msg:
+                alerts.append(msg)
+        elif col_schema.tipo == "numerico":
+            msg = _validate_numeric_column(series, col_schema)
+            if msg:
+                alerts.append(msg)
+        elif is_period_cat:
+            msg = _sync_categorical_period_order(table, col_schema)
+            if msg:
+                alerts.append(msg)
+            cand = _period_order_candidates(table, col_schema, validated)
+            if cand:
+                order_candidates[col_schema.coluna] = cand
+                if cand["melhor"] != "ia":
+                    col_schema.confianca = "incerta"
+                    alerts.append(
+                        f"Coluna '{col_schema.coluna}': a ordem da IA deixa {cand['buracos']['ia']} buraco(s) "
+                        f"no meio da série de dados; a ordem '{cand['melhor']}' deixa "
+                        f"{cand['buracos'][cand['melhor']]}. Escolha a ordem correta antes de calcular."
+                    )
+
+        unit_warning = _detect_mixed_units(series, col_schema.coluna)
+        if unit_warning:
+            mixed_units.append(unit_warning)
+
+    alerts.extend(_zero_block_alerts(table, validated))
+    uncertain = [
+        c.coluna
+        for c in validated.colunas
+        if (c.tipo in ("numerico", "data") or (c.tipo == "categorico" and c.papel == "periodo"))
+        and c.confianca in ("baixa", "incerta")
+    ]
+    return SchemaValidationResult(
+        schema_validado=validated,
+        alertas_validacao=alerts,
+        colunas_incertas=uncertain,
+        avisos_unidades_mistas=mixed_units,
+        ordens_candidatas=order_candidates,
+    )
+
+
+def check_schema_ready_for_analysis(
+    schema: SheetSchema,
+    table: pd.DataFrame | None = None,
+) -> tuple[bool, list[str]]:
+    """Gatekeeper: verifica se todas as colunas de cálculo e tempo estão livres de ambiguidade."""
+    blockers: list[str] = []
+    for col in schema.colunas:
+        is_period_cat = col.tipo == "categorico" and col.papel == "periodo"
+        if col.tipo not in ("numerico", "data") and not is_period_cat:
+            continue
+
+        if col.confianca in ("baixa", "incerta"):
+            blockers.append(
+                f"Coluna '{col.coluna}' ainda está marcada como '{col.confianca}'."
+            )
+
+        if table is not None and col.coluna in table.columns:
+            series = table[col.coluna]
+            if isinstance(series, pd.DataFrame):
+                series = series.iloc[:, 0]
+            if col.tipo == "data" and col.formato_data == "neutro":
+                ev = inspect_date_series_evidence(series)
+                if ev["has_slash_dates"]:
+                    blockers.append(
+                        f"Coluna '{col.coluna}': defina Formato Data (DMY ou MDY) em vez de 'neutro'."
+                    )
+            elif col.tipo == "numerico" and col.formato_numero == "neutro":
+                ev = inspect_numeric_series_evidence(series)
+                if ev["has_ambiguous_sep"]:
+                    blockers.append(
+                        f"Coluna '{col.coluna}': defina Formato Número (BR ou US) em vez de 'neutro'."
+                    )
+
+    return len(blockers) == 0, blockers
+</file>
+
+<file path="tests/test_analyzer_v2.py">
+import pandas as pd
+import pytest
+
+from analyzer import analyze_dataframe
+from data_processor import DataFileError
+from executive_report import (
+    AuditedExecutiveReport,
+    ExecutiveFindingItem,
+    ExecutiveReportContent,
+    MetricReference,
+    _resolve_and_audit_findings,
+    format_pt_br_value,
+    generate_executive_report_pdf,
+)
+from schema_inference import ColumnSchema, PeriodOrderItem, SheetSchema
+
+
+def test_gatekeeper_blocks_unconfirmed_schema():
+    df = pd.DataFrame({"Vendas": ["1,250", "2,500"]})
+    unconfirmed = SheetSchema(
+        colunas=[
+            ColumnSchema(
+                coluna="Vendas",
+                tipo="numerico",
+                papel="valor",
+                formato_numero="neutro",
+                confianca="incerta",
+                justificativa="ambíguo",
+            )
+        ]
+    )
+    with pytest.raises(DataFileError, match="ambiguidades"):
+        analyze_dataframe(df, unconfirmed)
+
+
+def test_non_additive_roles_never_sum_in_metrics_rankings_or_series():
+    df = pd.DataFrame(
+        {
+            "Periodo": ["Q1", "Q1", "Q2"],
+            "Regiao": ["Sul", "Sul", "Norte"],
+            "Margem": ["10,0%", "20,0%", "30,0%"],
+        }
+    )
+    schema = SheetSchema(
+        metrica_principal="Margem",
+        coluna_data_principal="Periodo",
+        colunas=[
+            ColumnSchema(
+                coluna="Periodo",
+                tipo="categorico",
+                papel="periodo",
+                confianca="alta",
+                justificativa="trimestre",
+                ordem_periodos=[
+                    PeriodOrderItem(rotulo="Q1", ordem=1, eh_agregado=False),
+                    PeriodOrderItem(rotulo="Q2", ordem=2, eh_agregado=False),
+                ],
+            ),
+            ColumnSchema(
+                coluna="Regiao",
+                tipo="categorico",
+                confianca="alta",
+                justificativa="dimensão",
+            ),
+            ColumnSchema(
+                coluna="Margem",
+                tipo="numerico",
+                papel="percentual",
+                formato_numero="BR",
+                confianca="alta",
+                justificativa="percentual",
+            ),
+        ],
+    )
+    report = analyze_dataframe(df, schema)
+    m_entry = report.indicadores["metricas"][0]
+    assert "total" not in m_entry
+    assert m_entry["media"] == 20.0
+
+    rk = report.indicadores["por_categoria"][0]
+    assert rk["operacao"] == "media"
+    sul_item = next(x for x in rk["principais"] if x["categoria"] == "Sul")
+    assert sul_item["valor"] == 15.0  # média de 10 e 20, jamais 30!
+
+    ts = report.indicadores["serie_temporal"]
+    assert ts["operacao"] == "media"
+    q1 = next(p for p in ts["periodos"] if p["periodo"] == "Q1")
+    assert q1["valor"] == 15.0
+
+
+def test_categorical_period_excludes_aggregates_and_preserves_gaps_as_none():
+    df = pd.DataFrame(
+        {
+            "Safra": ["25/26-01-MAR", "25/26-02-ABR", "25/26-03-MAI", "YTD 25/26"],
+            "Regiao": ["SP", "RJ", "SP", "SP"],
+            "Canal": ["Direto", "Indireto", "Direto", "Direto"],
+            "Receita": [100.0, 150.0, None, 250.0],
+        }
+    )
+    schema = SheetSchema(
+        metrica_principal="Receita",
+        coluna_data_principal="Safra",
+        colunas=[
+            ColumnSchema(
+                coluna="Safra",
+                tipo="categorico",
+                papel="periodo",
+                confianca="alta",
+                justificativa="safra",
+                ordem_periodos=[
+                    PeriodOrderItem(rotulo="25/26-01-MAR", ordem=1, eh_agregado=False),
+                    PeriodOrderItem(rotulo="25/26-02-ABR", ordem=2, eh_agregado=False),
+                    PeriodOrderItem(rotulo="25/26-03-MAI", ordem=3, eh_agregado=False),
+                    PeriodOrderItem(rotulo="YTD 25/26", ordem=4, eh_agregado=True),
+                ],
+            ),
+            ColumnSchema(coluna="Regiao", tipo="categorico", confianca="alta", justificativa="dim"),
+            ColumnSchema(coluna="Canal", tipo="categorico", confianca="alta", justificativa="dim"),
+            ColumnSchema(
+                coluna="Receita",
+                tipo="numerico",
+                papel="valor",
+                formato_numero="neutro",
+                confianca="alta",
+                justificativa="valor",
+            ),
+        ],
+    )
+    report = analyze_dataframe(df, schema)
+    ts = report.indicadores["serie_temporal"]
+    assert [p["periodo"] for p in ts["periodos"]] == [
+        "25/26-01-MAR",
+        "25/26-02-ABR",
+        "25/26-03-MAI",
+    ]
+    # Período futuro sem realização fica None, não 0.0
+    assert ts["periodos"][2]["valor"] is None
+    assert ts["periodos_agregados_excluidos"] == [{"periodo": "YTD 25/26", "valor": 250}]
+
+    # Payload do relatório omite ruído estrutural
+    rep_dict = report.to_report_dict()
+    assert "conversoes" not in rep_dict
+    assert "avisos_qualidade" not in rep_dict
+
+    # Gera PDF completo com os 3 gráficos compostos
+    audited = AuditedExecutiveReport(
+        conteudo=ExecutiveReportContent(
+            titulo_relatorio="Analise Comercial",
+            descobertas=[
+                ExecutiveFindingItem(
+                    titulo="Crescimento no segundo mes",
+                    texto_template="A receita subiu para {v1} em 25/26-02-ABR ({v2}).",
+                    referencias=[
+                        MetricReference(
+                            id="v1",
+                            caminho_json="indicadores.serie_temporal.periodos[1].valor",
+                            entidade="25/26-02-ABR",
+                            formato="quantidade",
+                        ),
+                        MetricReference(
+                            id="v2",
+                            caminho_json="indicadores.serie_temporal.variacao_ultimo_periodo_percentual",
+                            formato="percentual",
+                        ),
+                    ],
+                )
+            ],
+        ),
+        descobertas_renderizadas=[
+            {
+                "titulo": "Crescimento no segundo mes",
+                "texto": "A receita subiu para 150 em 25/26-02-ABR (50,0%).",
+            }
+        ],
+        auditoria_aprovada=True,
+        numeros_nao_encontrados=[],
+    )
+    pdf_bytes = generate_executive_report_pdf(audited, report=report)
+    assert pdf_bytes.startswith(b"%PDF")
+
+
+def test_high_cardinality_categorical_period_uses_configured_sort_rule():
+    labels = [f"2026-W{w:02d}" for w in range(1, 66)]
+    df = pd.DataFrame(
+        {
+            "Semana": list(reversed(labels)),
+            "Volume": list(range(1, 66)),
+        }
+    )
+    schema = SheetSchema(
+        metrica_principal="Volume",
+        coluna_data_principal="Semana",
+        colunas=[
+            ColumnSchema(
+                coluna="Semana",
+                tipo="categorico",
+                papel="periodo",
+                confianca="alta",
+                justificativa="65 semanas fiscais",
+                ordem_periodos=[],
+                ordenacao_alta_cardinalidade="natural",
+            ),
+            ColumnSchema(
+                coluna="Volume",
+                tipo="numerico",
+                papel="quantidade",
+                formato_numero="neutro",
+                confianca="alta",
+                justificativa="volume",
+            ),
+        ],
+    )
+    report = analyze_dataframe(df, schema)
+    ts = report.indicadores["serie_temporal"]
+    assert ts["inicio"] == "2026-W01"
+    assert ts["fim"] == "2026-W65"
+
+
+def test_non_computational_columns_never_block_gatekeeper():
+    df = pd.DataFrame(
+        {
+            "ID_Cliente": ["00123", "00456"],
+            "Obs": ["1,250", "04/05/2026"],
+            "Total": [500.0, 700.0],
+        }
+    )
+    schema = SheetSchema(
+        metrica_principal="Total",
+        colunas=[
+            ColumnSchema(
+                coluna="ID_Cliente",
+                tipo="identificador",
+                formato_numero="BR",
+                confianca="baixa",
+                justificativa="id",
+            ),
+            ColumnSchema(
+                coluna="Obs",
+                tipo="texto",
+                formato_data="DMY",
+                confianca="incerta",
+                justificativa="texto livre",
+            ),
+            ColumnSchema(
+                coluna="Total",
+                tipo="numerico",
+                papel="valor",
+                formato_numero="neutro",
+                confianca="alta",
+                justificativa="total",
+            ),
+        ],
+    )
+    report = analyze_dataframe(df, schema)
+    assert report.dataframe["ID_Cliente"].tolist() == ["00123", "00456"]
+    assert report.indicadores["metricas"][0]["total"] == 1200
+
+
+def test_resolve_and_audit_interpolates_pt_br_and_enforces_entity_binding():
+    payload = {
+        "resumo": {"registros": 450},
+        "indicadores": {
+            "metricas": [{"coluna": "Volume", "total": 1774700000}],
+            "por_categoria": [
+                {
+                    "coluna": "Segmento",
+                    "principais": [
+                        {"categoria": "Posto Revendedor", "valor": 1394914200, "participacao_percentual": 78.6},
+                        {"categoria": "Consumidor Final", "valor": 379785800, "participacao_percentual": 21.4},
+                    ],
+                }
+            ],
+            "serie_temporal": {"variacao_ultimo_periodo_percentual": -14.9},
+        },
+    }
+
+    valid_content = ExecutiveReportContent(
+        titulo_relatorio="Analise de Volume",
+        descobertas=[
+            ExecutiveFindingItem(
+                titulo="Desempenho e Concentracao",
+                texto_template=(
+                    "Volume total de {v1} em {v2} registros, com alta concentracao em "
+                    "Posto Revendedor ({v3}) e retracao recente de {v4}."
+                ),
+                referencias=[
+                    MetricReference(
+                        id="v1",
+                        caminho_json="indicadores.metricas[0].total",
+                        entidade="Volume",
+                        formato="quantidade",
+                    ),
+                    MetricReference(id="v2", caminho_json="resumo.registros", formato="inteiro"),
+                    MetricReference(
+                        id="v3",
+                        caminho_json="indicadores.por_categoria[0].principais[0].participacao_percentual",
+                        entidade="Posto Revendedor",
+                        formato="percentual",
+                    ),
+                    MetricReference(
+                        id="v4",
+                        caminho_json="indicadores.serie_temporal.variacao_ultimo_periodo_percentual",
+                        formato="percentual",
+                    ),
+                ],
+            )
+        ],
+    )
+    rendered, ok, missing, probs = _resolve_and_audit_findings(valid_content, payload)
+    assert ok is True, probs
+    assert not missing and not probs
+    assert rendered[0]["texto"] == (
+        "Volume total de 1,77 bilhão em 450 registros, com alta concentracao em "
+        "Posto Revendedor (78,6%) e retracao recente de -14,9%."
+    )
+    assert format_pt_br_value(1_774_700, "quantidade") == "1,77M"
+
+    # Bloqueia número pertencente a 'Consumidor Final' quando atribuído a 'Posto Revendedor'
+    wrong_entity = ExecutiveReportContent(
+        titulo_relatorio="Teste Entidade Trocada",
+        descobertas=[
+            ExecutiveFindingItem(
+                titulo="Atribuicao errada",
+                texto_template="Posto Revendedor responde por {v1} do total.",
+                referencias=[
+                    MetricReference(
+                        id="v1",
+                        caminho_json="indicadores.por_categoria[0].principais[1].participacao_percentual",
+                        entidade="Posto Revendedor",
+                        formato="percentual",
+                    )
+                ],
+            )
+        ],
+    )
+    _, ok2, _, probs2 = _resolve_and_audit_findings(wrong_entity, payload)
+    assert ok2 is False
+    assert any("Consumidor Final" in p for p in probs2)
+
+    # Bloqueia número literal solto no texto sem referência ao JSON
+    stray_num = ExecutiveReportContent(
+        titulo_relatorio="Teste Chute",
+        descobertas=[
+            ExecutiveFindingItem(
+                titulo="Numero solto",
+                texto_template="O faturamento atingiu 999999 no periodo.",
+                referencias=[],
+            )
+        ],
+    )
+    _, ok3, missing3, _ = _resolve_and_audit_findings(stray_num, payload)
+    assert ok3 is False
+    assert missing3 == [999999.0]
+
+
+# ---------------------------------------------------------------------------
+# Regressões genéricas (sem nomes/rótulos de domínio nas regras; só estrutura dos dados)
+# ---------------------------------------------------------------------------
+def _two_cycle_df():
+    keys = []
+    for cyc in ("C1", "C2"):
+        keys += [f"{cyc}-11-x", f"{cyc}-12-y", f"{cyc}-01-z", f"{cyc}-02-w"]
+    real = {k: float(10 + n) for n, k in enumerate(keys)}
+    real["C2-11-x"] = real["C2-12-y"] = None  # ainda sem realizado no começo do ciclo 2
+    return pd.DataFrame(
+        {"P": keys, "Real": [real[k] for k in keys], "Ref": [0.0 if k.startswith("C1") else 70.0 for k in keys]}
+    )
+
+
+def _two_cycle_schema(order, zero_flag=False):
+    return SheetSchema(
+        metrica_principal="Real",
+        coluna_data_principal="P",
+        colunas=[
+            ColumnSchema(coluna="P", tipo="categorico", papel="periodo", confianca="alta", justificativa="p",
+                         ordem_periodos=[PeriodOrderItem(rotulo=l, ordem=i + 1) for i, l in enumerate(order)]),
+            ColumnSchema(coluna="Real", tipo="numerico", papel="quantidade", confianca="alta", justificativa="v"),
+            ColumnSchema(coluna="Ref", tipo="numerico", papel="quantidade", confianca="alta",
+                         justificativa="v", zero_e_ausente=zero_flag),
+        ],
+    )
+
+
+def test_validation_exposes_order_candidates_but_never_replaces_ai_order():
+    from schema_inference import validate_schema_against_data
+
+    df = _two_cycle_df()
+    ai_order = list(dict.fromkeys(df["P"]))
+    res = validate_schema_against_data(df, _two_cycle_schema(ai_order))
+    kept = [o.rotulo for o in sorted(res.schema_validado.colunas[0].ordem_periodos, key=lambda o: o.ordem)]
+    assert kept == ai_order                       # nada é sobrescrito em silêncio
+    cand = res.ordens_candidatas["P"]
+    assert cand["buracos"]["ia"] > cand["buracos"]["alfanumerica"] == 0
+    assert cand["melhor"] == "alfanumerica"
+    assert "P" in res.colunas_incertas            # exige decisão humana
+    assert any("zeros exatos" in a for a in res.alertas_validacao)  # alerta de zeros em bloco
+
+
+def test_zero_is_missing_only_when_confirmed_and_analyzer_flags_bad_order():
+    df = _two_cycle_df()
+    order = sorted(df["P"])
+    off = analyze_dataframe(df, _two_cycle_schema(order, zero_flag=False)).indicadores["serie_temporal"]
+    assert off["periodos"][0]["valor_comparativo"] == 0.0     # sem decisão do usuário, zero é zero
+    rep = analyze_dataframe(df, _two_cycle_schema(order, zero_flag=True))
+    on = rep.indicadores["serie_temporal"]
+    assert on["periodos"][0]["valor_comparativo"] is None and on["periodos"][-1]["valor_comparativo"] == 70.0
+    assert any(c.get("conversao") == "zeros_como_ausentes" for c in rep.conversoes)
+    assert on["ordem_suspeita"] is False and on["lacunas_internas"] == 0
+    bad = analyze_dataframe(df, _two_cycle_schema(list(dict.fromkeys(df["P"])))).indicadores["serie_temporal"]
+    assert bad["ordem_suspeita"] is True and bad["lacunas_internas"] > 0
+
+
+def test_chart_catalog_returns_distinct_charts_without_crashing():
+    from executive_report import build_report_charts
+
+    df = _two_cycle_df()
+    rep = analyze_dataframe(df, _two_cycle_schema(sorted(df["P"]), zero_flag=True))
+    charts = build_report_charts(rep)
+    assert 1 <= len(charts) <= 3 and len({t for t, _ in charts}) == len(charts)
+    assert all(png[:4] == b"\x89PNG" for _, png in charts)
+</file>
+
 <file path="app.py">
 """Interface completa do Spreadsheet Intelligence 2.
 
@@ -2859,14 +3849,59 @@ with st.sidebar:
             help="Você também pode salvar no arquivo .env na raiz do projeto.",
         ).strip()
 
-    model_input = st.text_input(
-        "Modelo OpenAI",
-        value=os.getenv("OPENAI_MODEL", "gpt-5.4-mini"),
+    model_options = ["gpt-5.4-nano", "gpt-5.4-mini", "gpt-5.4"]
+    default_schema_model = (
+        os.getenv("OPENAI_SCHEMA_MODEL") or os.getenv("OPENAI_MODEL", "gpt-5.4-nano")
+    ).strip()
+    default_report_model = (
+        os.getenv("OPENAI_REPORT_MODEL") or os.getenv("OPENAI_MODEL", "gpt-5.4-mini")
     ).strip()
 
+    schema_model_input = st.selectbox(
+        "Modelo — Etapa 2 (Esquema)",
+        options=model_options,
+        index=model_options.index(default_schema_model)
+        if default_schema_model in model_options
+        else 0,
+        help="gpt-5.4-nano é ~73% mais barato e protegido pela validação matemática.",
+    )
+    report_model_input = st.selectbox(
+        "Modelo — Etapa 5 (Relatório)",
+        options=model_options,
+        index=model_options.index(default_report_model)
+        if default_report_model in model_options
+        else 1,
+        help="gpt-5.4-mini entrega melhor redação executiva.",
+    )
+
+    st.divider()
+    st.subheader("Telemetria de Tokens & Custo")
+    usage_log = st.session_state.get("api_usage_log", {})
+    if usage_log:
+        total_in = sum(u["input_tokens"] for u in usage_log.values())
+        total_cached = sum(u["cached_tokens"] for u in usage_log.values())
+        total_out = sum(u["output_tokens"] for u in usage_log.values())
+        total_cost = sum(u["cost_usd"] for u in usage_log.values())
+
+        c_u1, c_u2 = st.columns(2)
+        c_u1.metric("Custo Acumulado", f"US$ {total_cost:.5f}")
+        c_u2.metric("Tokens Totais", f"{total_in + total_out:,}".replace(",", "."))
+        st.caption(
+            f"Entrada: {total_in:,} ({total_cached:,} em cache) | Saída: {total_out:,}".replace(
+                ",", "."
+            )
+        )
+        for step_name, u in usage_log.items():
+            st.caption(
+                f"• **{step_name}** (`{u['modelo']}`): {u['input_tokens']} in / "
+                f"{u['output_tokens']} out → **US$ {u['cost_usd']:.5f}**"
+            )
+    else:
+        st.caption("Nenhuma chamada à API realizada nesta sessão.")
+
     st.caption(
-        "Privacidade: todas as chamadas usam `store=False`. Irregularidades "
-        "estruturais da planilha ficam restritas ao Dashboard."
+        "Privacidade: todas as chamadas usam `store=False` e `reasoning='none'`. "
+        "Irregularidades estruturais ficam restritas ao Dashboard."
     )
 
 st.title("Spreadsheet Intelligence 2")
@@ -3076,9 +4111,17 @@ if not api_key_input:
 if run_ai_schema:
     with st.spinner("Classificando semântica e validando regras matemáticas..."):
         try:
+            schema_usage = {}
             inferred, _ = infer_sheet_schema(
-                triaged_table, model=model_input, api_key=api_key_input
+                triaged_table,
+                model=schema_model_input,
+                api_key=api_key_input,
+                usage_sink=schema_usage,
             )
+            if schema_usage:
+                st.session_state.setdefault("api_usage_log", {})[
+                    f"Esquema ({triage_sig[:6]})"
+                ] = schema_usage
             validation = validate_schema_against_data(triaged_table, inferred)
             st.session_state[schema_cache_key] = validation
             st.session_state.pop(confirmed_flag_key, None)
@@ -3500,13 +4543,34 @@ st.caption(
 
 exec_cache_key = f"v2_exec:{triage_sig}:{hash(report.to_report_json(indent=None))}"
 
-if st.button("Gerar Relatório Executivo", type="primary", disabled=not bool(api_key_input)):
+rep_b1, rep_b2 = st.columns([2, 1])
+with rep_b1:
+    run_exec_report = st.button(
+        "Gerar Relatório Executivo",
+        type="primary",
+        disabled=not bool(api_key_input) or exec_cache_key in st.session_state,
+    )
+with rep_b2:
+    if exec_cache_key in st.session_state and st.button("Regerar Relatório"):
+        del st.session_state[exec_cache_key]
+        run_exec_report = True
+
+if run_exec_report:
     with st.spinner("Gerando descobertas, interpolando métricas e auditando entidades..."):
         try:
+            report_usage = {}
             audited = generate_executive_report(
-                report, model=model_input, api_key=api_key_input
+                report,
+                model=report_model_input,
+                api_key=api_key_input,
+                usage_sink=report_usage,
             )
+            if report_usage:
+                st.session_state.setdefault("api_usage_log", {})[
+                    f"Relatório ({triage_sig[:6]})"
+                ] = report_usage
             st.session_state[exec_cache_key] = audited
+            st.rerun()
         except ExecutiveReportError as error:
             st.error(str(error))
 
@@ -3553,13 +4617,11 @@ from __future__ import annotations
 
 import io
 import json
-import math
 import os
 import re
 import tempfile
-import unicodedata
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
 import matplotlib
 matplotlib.use("Agg")
@@ -3570,63 +4632,27 @@ from matplotlib.ticker import FuncFormatter
 from dotenv import load_dotenv
 from fpdf import FPDF
 from openai import APIConnectionError, APIError, AuthenticationError, OpenAI, RateLimitError
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from analyzer import AnalysisReport
+from schema_inference import extract_response_usage
 
 load_dotenv()
-
-ReferenceFormat = Literal["quantidade", "percentual", "inteiro"]
 
 
 class ExecutiveReportError(Exception):
     """Erro ao gerar ou validar o relatório executivo."""
 
 
-class MetricReference(BaseModel):
-    id: str = Field(
-        description="Identificador curto do placeholder usado no texto (ex.: 'v1', 'v2')."
-    )
-    caminho_json: str = Field(
-        description=(
-            "Caminho exato até o campo numérico no JSON usando pontos e colchetes "
-            "(ex.: 'indicadores.metricas[0].total', "
-            "'indicadores.por_categoria[0].principais[0].participacao_percentual', "
-            "'indicadores.serie_temporal.variacao_ultimo_periodo_percentual', "
-            "'resumo.registros')."
-        )
-    )
-    entidade: str | None = Field(
-        default=None,
-        description=(
-            "Nome exato da entidade dona deste número no mesmo objeto do JSON, quando existir: "
-            "valor de 'categoria' (em principais), 'coluna' (em metricas/por_categoria/anomalias_dados), "
-            "ou 'periodo' (em periodos/razao_valor_comparativo). Use null apenas para campos globais sem entidade."
-        ),
-    )
-    formato: ReferenceFormat = Field(
-        default="quantidade",
-        description=(
-            "'quantidade' para totais, médias, volumes ou valores numéricos; "
-            "'percentual' para participações, taxas ou variações percentuais (adiciona '%'); "
-            "'inteiro' para contagens de registros ou categorias."
-        ),
-    )
-
-
 class ExecutiveFindingItem(BaseModel):
     titulo: str = Field(
         description="Rótulo executivo curto (2 a 5 palavras) da descoberta."
     )
-    texto_template: str = Field(
+    texto: str = Field(
         description=(
-            "Frase objetiva (máximo 28 palavras) usando placeholders '{id}' (ex.: '{v1}') para TODOS os "
-            "números citados, nomeando explicitamente as categorias/períodos relevantes."
+            "Frase objetiva (máximo 28 palavras) citando os números exatos do JSON "
+            "(formatados no padrão pt-BR) e nomeando as categorias ou períodos relevantes."
         )
-    )
-    referencias: list[MetricReference] = Field(
-        default_factory=list,
-        description="Lista exata das referências ao JSON que preenchem os placeholders de `texto_template`.",
     )
 
 
@@ -3642,10 +4668,7 @@ class ExecutiveReportContent(BaseModel):
 
 class AuditedExecutiveReport(BaseModel):
     conteudo: ExecutiveReportContent
-    descobertas_renderizadas: list[dict[str, str]] = Field(
-        default_factory=list,
-        description="Lista de {'titulo': ..., 'texto': ...} já com os valores interpolados e formatados em pt-BR.",
-    )
+    descobertas_renderizadas: list[dict[str, str]] = Field(default_factory=list)
     auditoria_aprovada: bool
     numeros_nao_encontrados: list[float] = Field(default_factory=list)
     problemas_auditoria: list[str] = Field(default_factory=list)
@@ -3655,302 +4678,217 @@ REPORT_SYSTEM_PROMPT = """Você é um analista sênior de Business Intelligence 
 Receba o JSON de estatísticas limpas (`to_report_dict`) e produza uma lista única de 4 a 6 descobertas principais que serão exibidas no topo da Página 1 (antes dos gráficos).
 
 Regras estritas:
-1. Bloco único e coeso (4 a 6 descobertas): cubra, nesta ordem lógica:
-   - Desempenho geral da métrica principal (total ou média e volume de registros);
-   - Concentração e liderança nas principais dimensões categóricas (citando as categorias líderes e seus pesos);
-   - Comportamento temporal / variação recente (quando houver série temporal válida) ou destaque comparativo.
-2. ZERO dicas estruturais de planilha: NUNCA comente sobre nulos, formatação de células, cabeçalhos, linhas duplicadas ou qualidade da extração. Fale exclusivamente sobre o comportamento dos dados de negócio.
-3. Concentração com nomes reais das categorias (NUNCA cite apenas nomes de colunas):
-   - PROIBIDO escrever frases genéricas como "O volume está altamente concentrado em COLUNA_A e COLUNA_B" ou "Top 2 de Categoria somam X%".
-   - OBRIGATÓRIO citar as categorias dominantes (`principais[i].categoria`) e seus pesos individuais (`principais[i].participacao_percentual`) ou valores (`principais[i].valor`).
-   - Exemplo de padrão esperado: "Alta concentração em Categoria X ({v1} do total) e nos itens Categoria Y ({v2}) e Categoria Z ({v3})".
-4. Referências determinísticas ao JSON (ZERO números soltos no texto):
-   - NUNCA escreva valores numéricos diretamente em `texto_template` (exceto rótulos exatos de período ou nomes de categoria que já contenham dígitos, como '2026-11').
-   - Para TODO número citado, insira um placeholder `{v1}`, `{v2}`, ... em `texto_template` e declare a referência correspondente em `referencias` com:
-     * `caminho_json`: caminho exato no JSON (ex.: `indicadores.por_categoria[0].principais[0].participacao_percentual`);
-     * `entidade`: nome exato da entidade dona do número no mesmo objeto JSON (`categoria`, `coluna` ou `periodo`);
-     * `formato`: `'quantidade'`, `'percentual'` ou `'inteiro'`.
-   - O código Python validará se `entidade` corresponde ao objeto apontado por `caminho_json` e formatará os números automaticamente no padrão pt-BR (não inclua símbolos de moeda ou unidades inventadas).
+1. Bloco único e coeso (4 a 6 descobertas): cubra desempenho geral da métrica principal, liderança/concentração nas dimensões categóricas e comportamento temporal ou destaque comparativo.
+2. ZERO dicas estruturais de planilha: NUNCA comente sobre nulos, formatação de células, cabeçalhos, linhas duplicadas ou qualidade da extração. Fale exclusivamente sobre os dados de negócio.
+3. Nomeie as categorias dominantes (`principais[i].categoria`) e seus pesos (`participacao_percentual`) ou valores (`valor`) reais, sem inventar unidades monetárias ou físicas ausentes no JSON.
+4. Fidelidade numérica: cite APENAS valores que existam no JSON recebido (formatados no padrão pt-BR, como `1.234,56` ou `-2,9%`), sem fazer contas mentais extras.
 5. Respeite o tipo de agregação: se `operacao` for 'media', refira-se sempre à média (nunca chame média de 'total').
 6. Série temporal: "último período" é SEMPRE `ultimo_periodo_com_dado`, comparado a `periodo_anterior_com_dado`. Se `ordem_suspeita` for true ou `lacunas_internas` > 0, NÃO conclua nada sobre tendência, pico ou vale temporal.
-7. Para relacionar valor e comparativo use somente `razao_valor_comparativo` (já calculada)."""
+7. Para relacionar valor e comparativo use somente `razoes_chave` / `razao_valor_comparativo`."""
 
 
 # ---------------------------------------------------------------------------
-# Formatação pt-BR Determinística (sem inventar unidades físicas/monetárias)
+# Auditoria Numérica Simples (sem placeholders ou checagem rígida de entidade)
 # ---------------------------------------------------------------------------
-def format_pt_br_value(val: float, fmt: ReferenceFormat = "quantidade") -> str:
-    """Formata um número no padrão pt-BR conforme o tipo da variável, sem inventar unidades."""
-    num = float(val)
-    if abs(num) < 1e-12:
-        num = 0.0
-
-    if fmt == "percentual":
-        if num != 0.0 and abs(num) < 0.1:
-            return f"{num:.2f}".replace(".", ",") + "%"
-        return f"{num:.1f}".replace(".", ",") + "%"
-
-    if fmt == "inteiro":
-        return f"{int(round(num)):,}".replace(",", ".")
-
-    # fmt == "quantidade"
-    abs_v = abs(num)
-    if abs_v >= 1_000_000_000:
-        scaled = num / 1_000_000_000
-        unit = "bilhão" if abs(scaled) < 2.0 else "bilhões"
-        formatted = f"{scaled:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
-        return f"{formatted} {unit}"
-
-    if abs_v >= 1_000_000:
-        scaled = num / 1_000_000
-        decimals = 2 if abs(scaled) < 10.0 else 1
-        formatted = f"{scaled:,.{decimals}f}".replace(",", "X").replace(".", ",").replace("X", ".")
-        return f"{formatted}M"
-
-    if abs(num - round(num)) < 1e-9:
-        return f"{int(round(num)):,}".replace(",", ".")
-
-    if abs_v >= 1.0:
-        return f"{num:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
-
-    trimmed = f"{num:.4f}".rstrip("0").rstrip(".")
-    return trimmed.replace(".", ",")
+_THOUSANDS_BR_RE = re.compile(r"[-+]?\d{1,3}(?:\.\d{3})+(?:,\d+)?(?:\s?(?:%|k|M|B)\b)?")
+_SIMPLE_NUM_RE = re.compile(r"(?<![\w/.-])[-+]?\d+(?:[.,]\d+)?(?:\s?(?:%|k|M|B)\b)?(?![\w/.-])")
+_DIGITS_IN_STR_RE = re.compile(r"\d+(?:[.,]\d+)?")
 
 
-# ---------------------------------------------------------------------------
-# Resolução Determinística de Caminhos JSON & Auditoria de Entidade
-# ---------------------------------------------------------------------------
-_PATH_TOKEN_RE = re.compile(r"([^\.\[\]]+)|\[(\d+)\]")
-_PLACEHOLDER_RE = re.compile(r"\{([a-zA-Z0-9_]+)\}")
-_NUM_IN_TEXT_RE = re.compile(r"(?<![\w/-])[-+]?\d+(?:[.,]\d+)?(?:\s?%)?(?![\w/-])")
-
-
-def _norm_entity(text: Any) -> str:
-    s = unicodedata.normalize("NFKC", str(text)).strip().lower()
-    return re.sub(r"\s+", " ", s)
-
-
-def _numbers_in_text(text: str) -> list[float]:
+def _extract_numbers_from_text(text: str) -> list[float]:
+    """Extrai números escritos no texto (suporta milhar/decimal pt-BR e sufixos %, k, M, B)."""
     out: list[float] = []
-    for tok in _NUM_IN_TEXT_RE.findall(text):
+
+    def _clean_token(raw: str) -> float | None:
+        cleaned = re.sub(r"(?:%|k|M|B)$", "", raw.strip()).strip()
         try:
-            out.append(float(tok.replace("%", "").strip().replace(",", ".")))
+            return float(cleaned)
         except ValueError:
-            continue
+            return None
+
+    def _consume_br(m: re.Match[str]) -> str:
+        val = _clean_token(m.group(0).replace(".", "").replace(",", "."))
+        if val is not None:
+            out.append(val)
+        return " "
+
+    cleaned_text = _THOUSANDS_BR_RE.sub(_consume_br, text)
+    for tok in _SIMPLE_NUM_RE.findall(cleaned_text):
+        val = _clean_token(tok.replace(",", "."))
+        if val is not None:
+            out.append(val)
     return out
 
 
-def _collect_string_labels(obj: Any, bucket: set[str]) -> None:
+def _collect_allowed_numbers(obj: Any, bucket: set[float]) -> None:
+    """Coleta todos os números do JSON (incluindo escalas k/M/B e dígitos em rótulos)."""
+    if isinstance(obj, bool) or obj is None:
+        return
     if isinstance(obj, str):
-        s = obj.strip()
-        if s:
-            bucket.add(s)
+        for tok in _DIGITS_IN_STR_RE.findall(obj):
+            try:
+                bucket.add(abs(float(tok.replace(",", "."))))
+            except ValueError:
+                pass
+        return
+    if isinstance(obj, (int, float)):
+        val = abs(float(obj))
+        bucket.add(val)
+        if val >= 1_000:
+            bucket.add(val / 1_000)
+        if val >= 1_000_000:
+            bucket.add(val / 1_000_000)
+        if val >= 1_000_000_000:
+            bucket.add(val / 1_000_000_000)
         return
     if isinstance(obj, dict):
         for v in obj.values():
-            _collect_string_labels(v, bucket)
+            _collect_allowed_numbers(v, bucket)
     elif isinstance(obj, (list, tuple)):
         for item in obj:
-            _collect_string_labels(item, bucket)
+            _collect_allowed_numbers(item, bucket)
 
 
-def _resolve_json_path(
-    payload: dict[str, Any], path: str
-) -> tuple[float, list[dict[str, Any]], list[int]]:
-    """Navega em `payload` seguindo `caminho_json` e retorna (valor_numerico, dicts_ancestrais, indices_lista)."""
-    clean = path.strip()
-    if clean.startswith("$"):
-        clean = clean[1:]
-    clean = clean.lstrip(".")
-    if not clean:
-        raise ValueError("Caminho JSON vazio.")
-
-    pos = 0
-    tokens: list[tuple[str, str | int]] = []
-    while pos < len(clean):
-        if clean[pos] == ".":
-            pos += 1
-            if pos >= len(clean) or clean[pos] == ".":
-                raise ValueError(f"Sintaxe inválida no caminho JSON: '{path}'.")
-            continue
-        m = _PATH_TOKEN_RE.match(clean, pos)
-        if not m:
-            raise ValueError(f"Token inválido em '{path}' na posição {pos}.")
-        if m.group(1) is not None:
-            tokens.append(("key", m.group(1)))
-        else:
-            tokens.append(("idx", int(m.group(2))))
-        pos = m.end()
-
-    curr: Any = payload
-    ancestors: list[dict[str, Any]] = []
-    list_indices: list[int] = []
-    for kind, tok in tokens:
-        if kind == "key":
-            if not isinstance(curr, dict) or tok not in curr:
-                raise KeyError(f"Campo '{tok}' não encontrado em '{path}'.")
-            ancestors.append(curr)
-            curr = curr[tok]
-        else:
-            if not isinstance(curr, (list, tuple)) or not (0 <= int(tok) < len(curr)):
-                raise IndexError(f"Índice [{tok}] fora dos limites em '{path}'.")
-            list_indices.append(int(tok))
-            curr = curr[int(tok)]
-
-    if isinstance(curr, bool) or curr is None or not isinstance(curr, (int, float)):
-        raise TypeError(f"O destino de '{path}' não é numérico ({type(curr).__name__}).")
-    val = float(curr)
-    if math.isnan(val) or math.isinf(val):
-        raise ValueError(f"Valor inválido (NaN/Inf) em '{path}'.")
-    return val, ancestors, list_indices
-
-
-def _verify_entity_binding(
-    ref: MetricReference,
-    sentence_template: str,
-    ancestors: list[dict[str, Any]],
-    list_indices: list[int],
-) -> str | None:
-    """Verifica se o nó JSON apontado realmente pertence à entidade citada na frase."""
-    parent = ancestors[-1] if ancestors else {}
-    norm_sentence = _norm_entity(sentence_template)
-
-    # Caso 1: Matriz cruzada (cruzamento_dimensoes.matriz[r][c])
-    if "matriz" in parent and "linhas" in parent and "colunas" in parent and len(list_indices) >= 2:
-        r_idx, c_idx = list_indices[-2], list_indices[-1]
-        linhas = parent.get("linhas", [])
-        colunas = parent.get("colunas", [])
-        if 0 <= r_idx < len(linhas) and 0 <= c_idx < len(colunas):
-            r_ent, c_ent = str(linhas[r_idx]), str(colunas[c_idx])
-            if ref.entidade:
-                norm_decl = _norm_entity(ref.entidade)
-                if _norm_entity(r_ent) not in norm_decl and _norm_entity(c_ent) not in norm_decl:
-                    return (
-                        f"Referência '{{{ref.id}}}' ({ref.caminho_json}) corresponde a "
-                        f"'{r_ent}' × '{c_ent}', não a '{ref.entidade}'."
-                    )
-            if _norm_entity(r_ent) not in norm_sentence and _norm_entity(c_ent) not in norm_sentence:
-                return (
-                    f"Referência '{{{ref.id}}}' pertence ao cruzamento '{r_ent}' × '{c_ent}', "
-                    "não citado na frase."
-                )
-        return None
-
-    # Caso 2: Objeto de categoria, período ou coluna
-    entity_key: str | None = None
-    actual_entity: str | None = None
-    for candidate_key in ("categoria", "periodo", "coluna"):
-        if candidate_key in parent and parent[candidate_key] is not None:
-            entity_key = candidate_key
-            actual_entity = str(parent[candidate_key])
-            break
-
-    if entity_key is not None and actual_entity is not None:
-        if ref.entidade is not None and ref.entidade.strip() != "":
-            if _norm_entity(ref.entidade) != _norm_entity(actual_entity):
-                return (
-                    f"Referência '{{{ref.id}}}' ({ref.caminho_json}) pertence a "
-                    f"{entity_key}='{actual_entity}', não a '{ref.entidade}'."
-                )
-        if entity_key in ("categoria", "periodo") and _norm_entity(actual_entity) not in norm_sentence:
-            return (
-                f"Referência '{{{ref.id}}}' pertence a {entity_key}='{actual_entity}', "
-                "que não está mencionada na frase."
-            )
-        return None
-
-    # Caso 3: Objeto sem chave direta de entidade (ex.: resumo ou serie_temporal raiz)
-    if ref.entidade is not None and ref.entidade.strip() != "":
-        allowed_meta = {
-            _norm_entity(v)
-            for v in parent.values()
-            if isinstance(v, str) and v.strip() != ""
-        }
-        if allowed_meta and _norm_entity(ref.entidade) not in allowed_meta:
-            return (
-                f"Referência '{{{ref.id}}}' ({ref.caminho_json}) declarou entidade='{ref.entidade}', "
-                "incompatível com o escopo do campo no JSON."
-            )
-
-    return None
-
-
-def _resolve_and_audit_findings(
-    content: ExecutiveReportContent,
-    report_payload: dict[str, Any],
+def _audit_report_numbers(
+    content: ExecutiveReportContent, report_payload: dict[str, Any]
 ) -> tuple[list[dict[str, str]], bool, list[float], list[str]]:
-    """Interpola os placeholders a partir do JSON e audita caminho, entidade e ausência de chutes."""
+    """Confere se os números escritos nas descobertas existem no JSON calculado."""
+    allowed: set[float] = {1.0, 2.0, 3.0, 4.0, 5.0}
+    _collect_allowed_numbers(report_payload, allowed)
+
     rendered: list[dict[str, str]] = []
+    missing: list[float] = []
     problems: list[str] = []
-    ungrounded_numbers: list[float] = []
-
-    known_labels: set[str] = set()
-    _collect_string_labels(report_payload, known_labels)
-    sorted_labels = sorted(known_labels, key=len, reverse=True)
-
-    for idx, item in enumerate(content.descobertas, start=1):
-        ref_map: dict[str, MetricReference] = {}
-        for ref in item.referencias:
-            if ref.id in ref_map:
-                problems.append(
-                    f"Descoberta {idx}: identificador de referência duplicado '{{{ref.id}}}'."
-                )
-            ref_map[ref.id] = ref
-
-        placeholders_in_text = _PLACEHOLDER_RE.findall(item.texto_template)
-        for ph in placeholders_in_text:
-            if ph not in ref_map:
-                problems.append(
-                    f"Descoberta {idx}: placeholder '{{{ph}}}' usado no texto sem referência declarada."
-                )
-
-        resolved_strings: dict[str, str] = {}
-        for ref_id, ref in ref_map.items():
-            if ref_id not in placeholders_in_text:
-                problems.append(
-                    f"Descoberta {idx}: referência '{{{ref_id}}}' declarada mas não utilizada no texto."
-                )
-            try:
-                num_val, ancestors, list_indices = _resolve_json_path(
-                    report_payload, ref.caminho_json
-                )
-            except (ValueError, KeyError, IndexError, TypeError) as exc:
-                problems.append(f"Descoberta {idx} ('{{{ref_id}}}'): {exc}")
-                continue
-
-            binding_err = _verify_entity_binding(
-                ref, item.texto_template, ancestors, list_indices
-            )
-            if binding_err:
-                problems.append(f"Descoberta {idx}: {binding_err}")
-                continue
-
-            resolved_strings[ref_id] = format_pt_br_value(num_val, ref.formato)
-
-        # Verifica se a IA inseriu números literais soltos fora dos placeholders e rótulos conhecidos
-        stripped_template = _PLACEHOLDER_RE.sub(" ", item.texto_template)
-        for lbl in sorted_labels:
-            if any(ch.isdigit() for ch in lbl):
-                stripped_template = stripped_template.replace(lbl, " ")
-        for stray in _numbers_in_text(stripped_template):
-            if stray not in ungrounded_numbers:
-                ungrounded_numbers.append(stray)
-            problems.append(
-                f"Descoberta {idx}: número literal '{stray}' escrito diretamente no texto sem referência ao JSON."
-            )
-
-        def _replace_match(m: re.Match[str]) -> str:
-            key = m.group(1)
-            return resolved_strings.get(key, f"[{key}]")
-
-        final_text = _PLACEHOLDER_RE.sub(_replace_match, item.texto_template)
-        rendered.append({"titulo": item.titulo.strip(), "texto": final_text.strip()})
 
     if not content.descobertas:
         problems.append("Nenhuma descoberta executiva retornada pela IA.")
 
-    approved = len(problems) == 0 and len(ungrounded_numbers) == 0
-    return rendered, approved, ungrounded_numbers, problems
+    for idx, item in enumerate(content.descobertas, start=1):
+        titulo = item.titulo.strip()
+        texto = item.texto.strip()
+        rendered.append({"titulo": titulo, "texto": texto})
+
+        for num in _extract_numbers_from_text(texto):
+            target = abs(float(num))
+            grounded = any(abs(target - a) <= max(0.15, a * 0.02) for a in allowed)
+            if not grounded:
+                if num not in missing:
+                    missing.append(num)
+                problems.append(
+                    f"Descoberta {idx}: número '{num}' não encontrado nos indicadores."
+                )
+
+    approved = len(problems) == 0 and len(missing) == 0
+    return rendered, approved, missing, problems
+
+
+def _compact_payload_for_llm(payload: dict[str, Any]) -> dict[str, Any]:
+    """Remove os 36 pontos brutos e a matriz 5x4 do prompt do LLM, preservando índices reais para auditoria."""
+    resumo = {
+        k: v
+        for k, v in (payload.get("resumo") or {}).items()
+        if k != "colunas_por_tipo"
+    }
+    ind = payload.get("indicadores") or {}
+
+    metricas_compactas = [
+        {
+            k: m[k]
+            for k in (
+                "coluna",
+                "papel",
+                "agregacao_principal",
+                "total",
+                "media",
+                "mediana",
+                "minimo",
+                "maximo",
+                "preenchidos",
+            )
+            if k in m
+        }
+        for m in (ind.get("metricas") or [])[:4]
+    ]
+
+    categorias_compactas = [
+        {
+            "coluna": cat.get("coluna"),
+            "metrica": cat.get("metrica"),
+            "operacao": cat.get("operacao"),
+            "total_categorias": cat.get("total_categorias"),
+            "concentracao_top2_percentual": cat.get("concentracao_top2_percentual"),
+            "concentracao_top3_percentual": cat.get("concentracao_top3_percentual"),
+            "principais": (cat.get("principais") or [])[:3],
+        }
+        for cat in (ind.get("por_categoria") or [])[:3]
+    ]
+
+    compact_ind: dict[str, Any] = {
+        "metricas": metricas_compactas,
+        "por_categoria": categorias_compactas,
+    }
+
+    ts = ind.get("serie_temporal")
+    if isinstance(ts, dict):
+        periodos = ts.get("periodos") or []
+        alvos = {
+            ts.get("ultimo_periodo_com_dado"),
+            ts.get("periodo_anterior_com_dado"),
+            ts.get("melhor_periodo"),
+            ts.get("pior_periodo"),
+        }
+        alvos.discard(None)
+
+        pontos_chave: list[dict[str, Any]] = []
+        for idx, p in enumerate(periodos):
+            if p.get("valor") is None:
+                continue
+            if not pontos_chave or p.get("periodo") in alvos:
+                item = {
+                    "indice_periodos": idx,
+                    "periodo": p["periodo"],
+                    "valor": p["valor"],
+                }
+                if p.get("valor_comparativo") is not None:
+                    item["valor_comparativo"] = p["valor_comparativo"]
+                pontos_chave.append(item)
+
+        razoes = ts.get("razao_valor_comparativo") or []
+        razoes_chave = []
+        if razoes:
+            indices_r = sorted({0, len(razoes) - 1})
+            razoes_chave = [
+                {
+                    "indice_razao": idx,
+                    "periodo": razoes[idx]["periodo"],
+                    "razao_percentual": razoes[idx]["razao_percentual"],
+                }
+                for idx in indices_r
+            ]
+
+        ts_compacto = {
+            k: v
+            for k, v in ts.items()
+            if k not in {"periodos", "razao_valor_comparativo"}
+        }
+        ts_compacto["pontos_chave"] = pontos_chave
+        if razoes_chave:
+            ts_compacto["razoes_chave"] = razoes_chave
+        compact_ind["serie_temporal"] = ts_compacto
+
+    anomalias_compactas = [
+        {
+            k: a[k]
+            for k in ("tipo", "coluna", "gravidade", "quantidade", "percentual_registros")
+            if k in a
+        }
+        for a in (payload.get("anomalias_dados") or [])[:3]
+    ]
+
+    out: dict[str, Any] = {"resumo": resumo, "indicadores": compact_ind}
+    if anomalias_compactas:
+        out["anomalias_dados"] = anomalias_compactas
+    return out
 
 
 def generate_executive_report(
@@ -3958,9 +4896,14 @@ def generate_executive_report(
     client: Any | None = None,
     model: str | None = None,
     api_key: str | None = None,
+    usage_sink: dict[str, Any] | None = None,
 ) -> AuditedExecutiveReport:
     """Gera descobertas executivas unificadas, resolve valores do JSON e audita entidades."""
-    resolved_model = (model or os.getenv("OPENAI_MODEL", "gpt-5.4-mini")).strip()
+    resolved_model = (
+        model
+        or os.getenv("OPENAI_REPORT_MODEL")
+        or os.getenv("OPENAI_MODEL", "gpt-5.4-mini")
+    ).strip()
     if client is None:
         resolved_key = (api_key or os.getenv("OPENAI_API_KEY", "")).strip()
         if not resolved_key or resolved_key == "cole_sua_chave_localmente":
@@ -3970,17 +4913,21 @@ def generate_executive_report(
         client = OpenAI(api_key=resolved_key)
 
     payload = report.to_report_dict()
+    llm_payload = _compact_payload_for_llm(payload)
     user_prompt = (
         "Gere o relatório executivo unificado com base exclusivamente nestes indicadores:\n"
-        + json.dumps(payload, ensure_ascii=False, indent=2)
+        + json.dumps(llm_payload, ensure_ascii=False, separators=(",", ":"))
     )
 
     try:
         response = client.responses.parse(
-            model=model or resolved_model,
+            model=resolved_model,
             instructions=REPORT_SYSTEM_PROMPT,
             input=user_prompt,
             text_format=ExecutiveReportContent,
+            reasoning={"effort": "none"},
+            max_output_tokens=2048,
+            prompt_cache_key="si2_report_v1",
             store=False,
         )
     except AuthenticationError as exc:
@@ -3997,6 +4944,13 @@ def generate_executive_report(
         ) from exc
     except APIError as exc:
         raise ExecutiveReportError(f"Erro na API da OpenAI: {exc}") from exc
+    except ValidationError as exc:
+        raise ExecutiveReportError(
+            "A resposta do modelo veio incompleta ou inválida ao gerar o relatório. Tente novamente."
+        ) from exc
+
+    if usage_sink is not None:
+        usage_sink.update(extract_response_usage(response, resolved_model))
 
     parsed = getattr(response, "output_parsed", None)
     if parsed is None:
@@ -4548,902 +5502,6 @@ def generate_executive_report_pdf(
 
     output = pdf.output()
     return bytes(output) if isinstance(output, (bytes, bytearray)) else output.encode("latin-1")
-</file>
-
-<file path="schema_inference.py">
-"""Inferência semântica de esquema e ordenação temporal categórica via OpenAI + Pydantic.
-
-Princípios do spreadsheet-intelligence2:
-- Opera sobre a tabela já triada e nomeada pelo usuário na Etapa 1 (1 única chamada API).
-- Amostra inteligente prioriza valores decisivos (milhar+decimal, dias > 12, variantes de
-  pontuação) antes de completar com exemplos aleatórios e outliers estruturais.
-- A IA é proibida de "chutar" formatos ambíguos: se não houver prova inequívoca na
-  amostra, deve retornar `confianca='incerta'` e `formato='neutro'`.
-- Zero regex de idioma ou domínio para ordenar períodos: `ordem_periodos` é armazenada
-  por coluna (`ColumnSchema.ordem_periodos`), detectando rótulos omitidos ou duplicados.
-- O Python valida matematicamente 100% das linhas, detecta formatos mistos na mesma
-  coluna (BR + US ou DMY + MDY), nunca sobrescreve divergências silenciosamente e
-  expõe o gatekeeper `pronto_para_calculo`.
-"""
-from __future__ import annotations
-
-import json
-import math
-import os
-import random
-import re
-from collections import Counter
-from datetime import date, datetime
-from typing import Any, Literal
-
-import pandas as pd
-from dotenv import load_dotenv
-from openai import APIConnectionError, APIError, AuthenticationError, OpenAI, RateLimitError
-from pydantic import BaseModel, Field
-
-from data_processor import FORMULA_ERROR_PATTERN
-
-load_dotenv()
-
-MAX_CATEGORICAL_PERIOD_LABELS = 60
-
-ColumnType = Literal[
-    "numerico",
-    "data",
-    "categorico",
-    "identificador",
-    "texto",
-    "booleano",
-    "vazio",
-]
-ColumnRole = Literal[
-    "valor",
-    "preco",
-    "quantidade",
-    "percentual",
-    "metrica",
-    "periodo",
-]
-NumberFormat = Literal["BR", "US", "neutro"]
-DateFormat = Literal["DMY", "MDY", "ISO", "neutro"]
-ConfidenceLevel = Literal["alta", "media", "baixa", "incerta"]
-HighCardinalitySortMode = Literal["natural", "aparicao"]
-
-
-class SchemaInferenceError(Exception):
-    """Erro ao inferir ou validar o esquema da planilha."""
-
-
-class PeriodOrderItem(BaseModel):
-    rotulo: str = Field(description="Texto exato do rótulo de período encontrado na coluna.")
-    ordem: int = Field(description="Posição cronológica 1-based (1 = período mais antigo).")
-    eh_agregado: bool = Field(
-        default=False,
-        description=(
-            "True se o rótulo representar um acumulado/totalizador (ex.: 'YTD', 'Ano 2026', "
-            "'Total Geral') que não deve ser plotado como um período individual na evolução."
-        ),
-    )
-
-
-class ColumnSchema(BaseModel):
-    coluna: str = Field(description="Nome exato da coluna na tabela triada.")
-    tipo: ColumnType = Field(
-        description=(
-            "Tipo semântico: 'numerico' (métricas calculáveis), 'data' (datas de calendário), "
-            "'categorico' (dimensões de agrupamento ou períodos textuais), 'identificador' "
-            "(IDs, CPFs, CEPs, códigos de pedido/documento que NUNCA são somados), "
-            "'texto' (descrições livres), 'booleano' ou 'vazio'."
-        )
-    )
-    papel: ColumnRole | None = Field(
-        default=None,
-        description=(
-            "Papel de negócio: quando tipo='numerico', use 'valor' ou 'quantidade' (somáveis), "
-            "ou 'preco', 'percentual', 'metrica' (apenas média/mediana, NUNCA somam). "
-            "Quando tipo='categorico', use 'periodo' se representar eixo temporal (ex.: Safra-Mês, Trimestre). "
-            "Caso contrário, null."
-        ),
-    )
-    formato_numero: NumberFormat = Field(
-        default="neutro",
-        description=(
-            "'BR' APENAS se houver evidência clara na amostra (ex.: 1.250,50 ou vírgula decimal 50,25); "
-            "'US' APENAS se houver evidência clara (ex.: 1,250.50 ou ponto decimal 50.25); "
-            "'neutro' para números puros sem pontuação, colunas não numéricas ou casos ambíguos (ex.: 1,250)."
-        ),
-    )
-    formato_data: DateFormat = Field(
-        default="neutro",
-        description=(
-            "'DMY' APENAS se houver evidência inequívoca na amostra (dia > 12 no 1º bloco, ex.: 25/03/2026); "
-            "'MDY' APENAS se houver evidência inequívoca (dia > 12 no 2º bloco, ex.: 03/25/2026); "
-            "'ISO' para ano-mês-dia (2026-03-25); "
-            "'neutro' se todas as datas da amostra tiverem ambos os blocos <= 12 ou para não-datas."
-        ),
-    )
-    confianca: ConfidenceLevel = Field(
-        description="Nível de certeza: 'alta', 'media', 'baixa' ou 'incerta'."
-    )
-    justificativa: str = Field(
-        description="Explicação objetiva (1 frase curta) do motivo da classificação."
-    )
-    ordem_periodos: list[PeriodOrderItem] = Field(
-        default_factory=list,
-        description=(
-            "Preencha quando tipo='categorico' e papel='periodo' e `valores_unicos_ordenacao` "
-            "estiver presente: inclua TODOS os rótulos únicos exatos ordenados cronologicamente "
-            "(ordem=1, 2, ...) e marque `eh_agregado=True` para acumulados/totais (YTD, Ano, Total). "
-            "Para as demais colunas, retorne lista vazia []."
-        ),
-    )
-    zero_e_ausente: bool = Field(
-        default=False,
-        description=(
-            "Apenas para tipo='numerico': True SOMENTE se a semântica da coluna indicar que o zero "
-            "exato significa 'dado não lançado/não aplicável' (e não um zero real). "
-            "Quantidades, vendas e saldos que podem ser zero de verdade são False. Na dúvida, False."
-        ),
-    )
-    ordenacao_alta_cardinalidade: HighCardinalitySortMode = Field(
-        default="natural",
-        description="Regra de ordenação caso tipo='categorico' + papel='periodo' ultrapasse 60 rótulos.",
-    )
-
-
-class SheetSchema(BaseModel):
-    metrica_principal: str | None = Field(
-        default=None,
-        description="Nome da coluna numérica principal para KPIs e gráficos, ou null.",
-    )
-    coluna_data_principal: str | None = Field(
-        default=None,
-        description="Nome da coluna temporal principal (tipo='data' ou tipo='categorico' com papel='periodo'), ou null.",
-    )
-    colunas: list[ColumnSchema]
-
-
-class SchemaValidationResult(BaseModel):
-    schema_validado: SheetSchema
-    alertas_validacao: list[str]
-    colunas_incertas: list[str]
-    avisos_unidades_mistas: list[str]
-    ordens_candidatas: dict[str, dict[str, Any]] = Field(default_factory=dict)
-
-    @property
-    def pronto_para_calculo(self) -> bool:
-        """Gatekeeper: True somente quando nenhuma coluna ativa de cálculo/tempo está ambígua."""
-        ok, _ = check_schema_ready_for_analysis(self.schema_validado)
-        return ok
-
-
-SYSTEM_PROMPT = """Você é um especialista em modelagem de dados corporativos e BI.
-Receba a amostra de uma tabela (já com cabeçalhos e nomes definidos pelo usuário) e retorne seu esquema semântico.
-
-Regras estritas:
-1. Classifique cada coluna pelo seu significado real de negócio (mesmo com siglas como VL_LIQ, QTD_EMB, NR_DOC, DT_EMISS, CEP, IBGE):
-   - Códigos, matrículas, CEPs, NFs, IDs e números de documento são `identificador` (NUNCA `numerico`).
-   - Preços unitários e tarifas têm `papel='preco'` (não devem ser somados como total).
-   - Receitas, custos, saldos, faturamento e descontos têm `papel='valor'`.
-   - Quantidades físicas, volumes e estoque têm `papel='quantidade'`.
-   - Taxas, margens e proporções têm `papel='percentual'`.
-   - Colunas numéricas que contêm textos ocasionais como 'Grátis' ou 'A combinar' ainda são `tipo='numerico'`.
-2. Proibição de chutes em formatos ambíguos:
-   - NUNCA adivinhe BR vs. US ou DMY vs. MDY quando a amostra não trouxer prova inequívoca.
-   - Para datas com barra/traço, só escolha 'DMY' se houver algum valor com 1º bloco > 12 (ex.: 25/03/2026) ou 'MDY' se houver 2º bloco > 12 (ex.: 03/25/2026). Se todos os exemplos tiverem dia e mês <= 12 (ex.: 04/05/2026), retorne `formato_data='neutro'` e `confianca='incerta'`.
-   - Para números, só escolha 'BR' ou 'US' quando houver combinação clara de milhar + decimal (ex.: 1.250,50 vs 1,250.50) ou decimal inequívoco. Se os exemplos forem apenas como '1,250' ou '1.250' (3 dígitos após um único separador), retorne `formato_numero='neutro'` e `confianca='incerta'`. Para inteiros/decimais puros sem pontuação ambígua, use `formato_numero='neutro'`.
-   - Para colunas que não sejam 'numerico', 'data' ou 'categorico'+'periodo', mantenha `formato_numero='neutro'` e `formato_data='neutro'`.
-3. Eixo temporal e ordenação semântica:
-   - Datas reais de calendário são `tipo='data'`.
-   - Períodos textuais ou fiscais (ex.: '25/26-01-MARÇO', 'Q1/26', 'Jan/26', '2025') são `tipo='categorico'` com `papel='periodo'`.
-   - A ORDEM DE APARIÇÃO DAS LINHAS NÃO É PROVA CRONOLÓGICA. Se os rótulos trouxerem numeração de sequência explícita (ou a coluna indicar ordenação/sequência), essa numeração prevalece sobre a ordem dos nomes de mês e sobre a ordem de aparição. Se houver dois critérios plausíveis, escolha o apoiado pela numeração e deixe `confianca='media'`.
-   - Para TODA coluna `categorico` + `periodo` que possuir `valores_unicos_ordenacao`, preencha `ordem_periodos` dentro da própria coluna com TODOS os rótulos exatos em ordem cronológica (1..N) e marque `eh_agregado=True` em totalizadores/acumulados ('YTD', 'Ano', 'Total')."""
-
-
-# ---------------------------------------------------------------------------
-# Regexes de validação matemática e amostragem inteligente
-# ---------------------------------------------------------------------------
-_SLASH_DATE_RE = re.compile(r"^(\d{1,2})[-/.](\d{1,2})[-/.](\d{2,4})(?:\s+.*)?$")
-_ISO_DATE_RE = re.compile(r"^\d{4}[-/.]\d{1,2}[-/.]\d{1,2}(?:\s+.*)?$")
-_BR_THOUSANDS_RE = re.compile(
-    r"^[+-]?(?:R\$\s*)?\d{1,3}(?:\.\d{3})+(?:,\d+)?%?$", re.IGNORECASE
-)
-_US_THOUSANDS_DEC_RE = re.compile(
-    r"^[+-]?(?:\$\s*)?\d{1,3}(?:,\d{3})+\.\d+%?$", re.IGNORECASE
-)
-_US_MULTI_THOUSANDS_RE = re.compile(
-    r"^[+-]?(?:\$\s*)?\d{1,3}(?:,\d{3}){2,}%?$", re.IGNORECASE
-)
-_COMMA_DEC_RE = re.compile(
-    r"^[+-]?(?:R\$\s*)?\d+,(?:\d{1,2}|\d{4,})%?$", re.IGNORECASE
-)
-_DOT_DEC_RE = re.compile(
-    r"^[+-]?(?:\$\s*)?\d+\.(?:\d{1,2}|\d{4,})%?$", re.IGNORECASE
-)
-_AMBIGUOUS_SEP_RE = re.compile(
-    r"^[+-]?(?:R\$\s*|\$\s*)?\d{1,3}[.,]\d{3}%?$", re.IGNORECASE
-)
-_PURE_NUMBER_RE = re.compile(r"^[+-]?\d+$")
-_MIXED_UNIT_RE = re.compile(r"^[+-]?\d+(?:[.,]\d+)?\s*([a-zA-ZÀ-ÿ]+)$")
-
-
-def _serialize_cell_preview(value: Any, max_len: int = 60) -> Any:
-    if value is None or (isinstance(value, float) and math.isnan(value)):
-        return None
-    if isinstance(value, (pd.Timestamp, datetime, date)):
-        return value.isoformat()
-    if isinstance(value, (int, float, bool)):
-        return value
-    text = str(value).strip()
-    return text[:max_len] + "…" if len(text) > max_len else text
-
-
-def _shape_signature(value: Any) -> str:
-    """Assinatura estrutural que diferencia padrões numéricos e de data na amostragem."""
-    if isinstance(value, bool):
-        return "bool"
-    if isinstance(value, (int, float)):
-        return "num"
-    if isinstance(value, (datetime, date, pd.Timestamp)):
-        return "date"
-    text = str(value).strip()
-    if FORMULA_ERROR_PATTERN.fullmatch(text):
-        return "formula_error"
-    if _ISO_DATE_RE.match(text):
-        return "date_iso"
-    m_date = _SLASH_DATE_RE.match(text)
-    if m_date:
-        p1, p2 = int(m_date.group(1)), int(m_date.group(2))
-        if p1 > 12:
-            return "date_dmy_proven"
-        if p2 > 12:
-            return "date_mdy_proven"
-        return "date_ambiguous"
-    if _BR_THOUSANDS_RE.fullmatch(text) or _COMMA_DEC_RE.fullmatch(text):
-        return "num_br"
-    if (
-        _US_THOUSANDS_DEC_RE.fullmatch(text)
-        or _US_MULTI_THOUSANDS_RE.fullmatch(text)
-        or _DOT_DEC_RE.fullmatch(text)
-    ):
-        return "num_us"
-    if _AMBIGUOUS_SEP_RE.fullmatch(text):
-        return "num_ambiguous_sep"
-    if _PURE_NUMBER_RE.fullmatch(text):
-        return "num_pure"
-    return "text"
-
-
-def _select_informative_examples(non_null: list[Any], rng: random.Random, limit: int = 5) -> list[Any]:
-    """Prioriza exemplos decisivos (provas de formato e variantes) antes de completar aleatoriamente."""
-    if len(non_null) <= limit:
-        return [_serialize_cell_preview(v) for v in non_null]
-
-    priority_sigs = (
-        "date_dmy_proven",
-        "date_mdy_proven",
-        "date_iso",
-        "num_br",
-        "num_us",
-        "num_ambiguous_sep",
-    )
-    chosen_indices: list[int] = []
-    seen_values: set[str] = set()
-
-    # 1. Garante ao menos 1 representante de cada assinatura decisiva presente na coluna
-    for target_sig in priority_sigs:
-        for idx, val in enumerate(non_null):
-            if idx in chosen_indices:
-                continue
-            if _shape_signature(val) == target_sig:
-                key = str(val).strip()
-                if key not in seen_values:
-                    seen_values.add(key)
-                    chosen_indices.append(idx)
-                    break
-        if len(chosen_indices) >= limit:
-            break
-
-    # 2. Completa com amostra aleatória dos demais registros
-    remaining_indices = [i for i in range(len(non_null)) if i not in chosen_indices]
-    if remaining_indices and len(chosen_indices) < limit:
-        extra = rng.sample(remaining_indices, min(limit - len(chosen_indices), len(remaining_indices)))
-        chosen_indices.extend(extra)
-
-    return [_serialize_cell_preview(non_null[i]) for i in chosen_indices[:limit]]
-
-
-def build_schema_sample(
-    table: pd.DataFrame,
-    seed: int = 42,
-) -> dict[str, Any]:
-    """Extrai amostra mínima e informativa da tabela triada pelo usuário para envio à OpenAI."""
-    rng = random.Random(seed)
-    columns_sample = []
-
-    for position in range(table.shape[1]):
-        col_name = str(table.columns[position])
-        series = table.iloc[:, position]
-        non_null = [
-            v
-            for v in series.tolist()
-            if v is not None
-            and not (isinstance(v, float) and math.isnan(v))
-            and str(v).strip() != ""
-        ]
-        total = len(series)
-        null_pct = round((total - len(non_null)) / total * 100, 1) if total else 100.0
-        unique_strings = list(dict.fromkeys(str(v).strip() for v in non_null))
-        distinct = len(unique_strings)
-
-        examples = _select_informative_examples(non_null, rng=rng, limit=5)
-
-        outliers: list[Any] = []
-        if non_null:
-            signatures = [_shape_signature(v) for v in non_null]
-            majority_sig, _ = Counter(signatures).most_common(1)[0]
-            seen_outliers: set[str] = set()
-            for val, sig in zip(non_null, signatures):
-                if sig != majority_sig:
-                    preview = _serialize_cell_preview(val)
-                    key = str(preview)
-                    if key not in seen_outliers:
-                        seen_outliers.add(key)
-                        outliers.append(preview)
-                    if len(outliers) >= 3:
-                        break
-
-        col_entry: dict[str, Any] = {
-            "coluna": col_name,
-            "percentual_nulos": null_pct,
-            "distintos": distinct,
-            "exemplos_aleatorios": examples,
-            "exemplos_fora_do_padrao": outliers,
-        }
-        if 1 <= distinct <= MAX_CATEGORICAL_PERIOD_LABELS:
-            col_entry["valores_unicos_ordenacao"] = unique_strings
-
-        columns_sample.append(col_entry)
-
-    return {
-        "total_registros": len(table),
-        "total_colunas": table.shape[1],
-        "colunas": columns_sample,
-    }
-
-
-def _call_openai_schema(
-    sample_payload: dict[str, Any],
-    client: Any,
-    model: str,
-) -> SheetSchema:
-    user_prompt = (
-        "Analise a amostra desta tabela e retorne o esquema semântico completo:\n"
-        + json.dumps(sample_payload, ensure_ascii=False, indent=2)
-    )
-    try:
-        response = client.responses.parse(
-            model=model,
-            instructions=SYSTEM_PROMPT,
-            input=user_prompt,
-            text_format=SheetSchema,
-            store=False,
-        )
-    except AuthenticationError as exc:
-        raise SchemaInferenceError(
-            "Chave da API OpenAI inválida ou expirada. Verifique OPENAI_API_KEY no .env."
-        ) from exc
-    except RateLimitError as exc:
-        raise SchemaInferenceError(
-            "Limite de requisições ou créditos da OpenAI atingido. Verifique seu saldo em Billing."
-        ) from exc
-    except APIConnectionError as exc:
-        raise SchemaInferenceError(
-            "Não foi possível conectar à API da OpenAI. Verifique sua conexão com a internet."
-        ) from exc
-    except APIError as exc:
-        raise SchemaInferenceError(f"Erro na API da OpenAI: {exc}") from exc
-
-    parsed = getattr(response, "output_parsed", None)
-    if parsed is None:
-        raise SchemaInferenceError(
-            "A IA não retornou um esquema estruturado válido (possível recusa ou resposta incompleta)."
-        )
-    return parsed
-
-
-def infer_sheet_schema(
-    table: pd.DataFrame,
-    client: Any | None = None,
-    model: str | None = None,
-    api_key: str | None = None,
-) -> tuple[SheetSchema, dict[str, Any]]:
-    """Executa a inferência semântica em 1 única chamada sobre a tabela triada."""
-    resolved_model = (model or os.getenv("OPENAI_MODEL", "gpt-5.4-mini")).strip()
-    if client is None:
-        resolved_key = (api_key or os.getenv("OPENAI_API_KEY", "")).strip()
-        if not resolved_key or resolved_key == "cole_sua_chave_localmente":
-            raise SchemaInferenceError(
-                "OPENAI_API_KEY não configurada. Adicione sua chave no .env ou na barra lateral."
-            )
-        client = OpenAI(api_key=resolved_key)
-
-    sample = build_schema_sample(table)
-    schema = _call_openai_schema(sample, client=client, model=resolved_model)
-
-    actual_cols = [str(c) for c in table.columns]
-    inferred_by_name = {c.coluna: c for c in schema.colunas}
-
-    aligned_columns: list[ColumnSchema] = []
-    for idx, col_name in enumerate(actual_cols):
-        if col_name in inferred_by_name:
-            aligned_columns.append(inferred_by_name[col_name])
-        elif idx < len(schema.colunas):
-            aligned_columns.append(
-                schema.colunas[idx].model_copy(update={"coluna": col_name})
-            )
-        else:
-            aligned_columns.append(
-                ColumnSchema(
-                    coluna=col_name,
-                    tipo="texto",
-                    confianca="incerta",
-                    justificativa="Coluna não retornada pela IA; revise manualmente.",
-                )
-            )
-    schema.colunas = aligned_columns
-    return schema, sample
-
-
-# ---------------------------------------------------------------------------
-# Validação Matemática & Gatekeeper (Python prova 100% dos registros)
-# ---------------------------------------------------------------------------
-def inspect_date_series_evidence(series: pd.Series) -> dict[str, bool]:
-    """Analisa evidência objetiva de formato de data em 100% das linhas."""
-    has_slash_dates = False
-    has_iso_dates = False
-    has_first_gt_12 = False
-    has_second_gt_12 = False
-
-    for val in series.dropna():
-        if isinstance(val, str):
-            text = val.strip()
-            if not text:
-                continue
-            if _ISO_DATE_RE.match(text):
-                has_iso_dates = True
-                continue
-            m = _SLASH_DATE_RE.match(text)
-            if m:
-                has_slash_dates = True
-                p1, p2 = int(m.group(1)), int(m.group(2))
-                if p1 > 12:
-                    has_first_gt_12 = True
-                if p2 > 12:
-                    has_second_gt_12 = True
-
-    return {
-        "has_slash_dates": has_slash_dates,
-        "has_iso_dates": has_iso_dates,
-        "has_first_gt_12": has_first_gt_12,
-        "has_second_gt_12": has_second_gt_12,
-    }
-
-
-def inspect_numeric_series_evidence(series: pd.Series) -> dict[str, bool]:
-    """Analisa evidência objetiva de localidade numérica BR vs. US em 100% das linhas."""
-    texts = [v.strip() for v in series.dropna() if isinstance(v, str) and v.strip()]
-    has_br = any(
-        _BR_THOUSANDS_RE.fullmatch(t) or _COMMA_DEC_RE.fullmatch(t) for t in texts
-    )
-    has_us = any(
-        _US_THOUSANDS_DEC_RE.fullmatch(t)
-        or _US_MULTI_THOUSANDS_RE.fullmatch(t)
-        or _DOT_DEC_RE.fullmatch(t)
-        for t in texts
-    )
-    has_ambiguous_sep = any(_AMBIGUOUS_SEP_RE.fullmatch(t) for t in texts)
-    return {
-        "has_br": has_br,
-        "has_us": has_us,
-        "has_ambiguous_sep": has_ambiguous_sep,
-    }
-
-
-def _validate_date_column(series: pd.Series, col_schema: ColumnSchema) -> str | None:
-    """Valida datas sem autocorreção silenciosa de divergências."""
-    ev = inspect_date_series_evidence(series)
-
-    # 1. Formato misto DMY + MDY na mesma coluna
-    if ev["has_first_gt_12"] and ev["has_second_gt_12"]:
-        col_schema.confianca = "incerta"
-        return (
-            f"Coluna '{col_schema.coluna}': formato de data misto detectado na mesma coluna "
-            "(coexistem datas com dia > 12 no 1º e no 2º campo). Confirme como tratar."
-        )
-
-    if not ev["has_slash_dates"]:
-        if ev["has_iso_dates"] and col_schema.formato_data == "neutro":
-            col_schema.formato_data = "ISO"
-        return None
-
-    # 2. Divergência entre o que a IA disse e a prova matemática -> nunca sobrescrever silenciosamente
-    if ev["has_first_gt_12"] and not ev["has_second_gt_12"]:
-        if col_schema.formato_data in ("MDY", "ISO"):
-            col_schema.confianca = "incerta"
-            return (
-                f"Coluna '{col_schema.coluna}': a IA sugeriu {col_schema.formato_data}, mas os dados "
-                "contêm valores > 12 no 1º campo (padrão DMY). Confirme o formato antes de calcular."
-            )
-        if col_schema.formato_data == "neutro":
-            col_schema.formato_data = "DMY"
-            if col_schema.confianca == "incerta":
-                col_schema.confianca = "alta"
-        return None
-
-    if ev["has_second_gt_12"] and not ev["has_first_gt_12"]:
-        if col_schema.formato_data in ("DMY", "ISO"):
-            col_schema.confianca = "incerta"
-            return (
-                f"Coluna '{col_schema.coluna}': a IA sugeriu {col_schema.formato_data}, mas os dados "
-                "contêm valores > 12 no 2º campo (padrão MDY). Confirme o formato antes de calcular."
-            )
-        if col_schema.formato_data == "neutro":
-            col_schema.formato_data = "MDY"
-            if col_schema.confianca == "incerta":
-                col_schema.confianca = "alta"
-        return None
-
-    # 3. Todas as datas têm dia e mês <= 12 -> ambiguidade real, exige confirmação humana
-    col_schema.confianca = "incerta"
-    return (
-        f"Coluna '{col_schema.coluna}': todas as datas possuem dia e mês ≤ 12. "
-        "Escolha explicitamente DMY (dia/mês) ou MDY (mês/dia) antes de calcular."
-    )
-
-
-def _validate_numeric_column(series: pd.Series, col_schema: ColumnSchema) -> str | None:
-    """Valida localidade numérica sem autocorreção silenciosa de divergências."""
-    ev = inspect_numeric_series_evidence(series)
-
-    # 1. Formato misto BR + US na mesma coluna
-    if ev["has_br"] and ev["has_us"]:
-        col_schema.confianca = "incerta"
-        return (
-            f"Coluna '{col_schema.coluna}': formato numérico misto detectado na mesma coluna "
-            "(valores em padrão BR e US coexistem). Confirme qual padrão aplicar."
-        )
-
-    # 2. Prova inequívoca de BR
-    if ev["has_br"]:
-        if col_schema.formato_numero == "US":
-            col_schema.confianca = "incerta"
-            return (
-                f"Coluna '{col_schema.coluna}': a IA sugeriu formato US, mas os valores "
-                "seguem o padrão brasileiro (vírgula decimal). Confirme antes de calcular."
-            )
-        if col_schema.formato_numero == "neutro":
-            col_schema.formato_numero = "BR"
-            if col_schema.confianca == "incerta":
-                col_schema.confianca = "alta"
-        return None
-
-    # 3. Prova inequívoca de US
-    if ev["has_us"]:
-        if col_schema.formato_numero == "BR":
-            col_schema.confianca = "incerta"
-            return (
-                f"Coluna '{col_schema.coluna}': a IA sugeriu formato BR, mas os valores "
-                "seguem o padrão americano (ponto decimal / vírgula milhar). Confirme antes de calcular."
-            )
-        if col_schema.formato_numero == "neutro":
-            col_schema.formato_numero = "US"
-            if col_schema.confianca == "incerta":
-                col_schema.confianca = "alta"
-        return None
-
-    # 4. Separador único ambíguo (ex.: '1,250' ou '1.250' sem decimais) -> não aceita 'neutro'
-    if ev["has_ambiguous_sep"]:
-        col_schema.confianca = "incerta"
-        return (
-            f"Coluna '{col_schema.coluna}': valores como '1,250' ou '1.250' sem decimais "
-            "explícitos são ambíguos entre milhar e decimal. Escolha BR ou US antes de calcular."
-        )
-
-    # 5. Apenas números puros sem pontuação ambígua -> 'neutro' é matematicamente exato
-    return None
-
-
-def _detect_mixed_units(series: pd.Series, column_name: str) -> str | None:
-    """Detecta colunas com unidades mistas anexadas aos números (ex.: '500g' e '1.2kg')."""
-    units: set[str] = set()
-    matched = 0
-    non_null = [v.strip() for v in series.dropna() if isinstance(v, str) and v.strip()]
-    if len(non_null) < 2:
-        return None
-    for text in non_null:
-        m = _MIXED_UNIT_RE.fullmatch(text)
-        if m:
-            matched += 1
-            units.add(m.group(1).lower())
-    if matched >= 2 and len(units) > 1:
-        ordered = ", ".join(sorted(units))
-        return (
-            f"Coluna '{column_name}' contém unidades mistas ({ordered}). "
-            "O sistema não converte unidades automaticamente."
-        )
-    return None
-
-
-def _sync_categorical_period_order(
-    table: pd.DataFrame,
-    col_schema: ColumnSchema,
-) -> str | None:
-    """Valida e reconcilia `ordem_periodos` por coluna, acusando duplicatas ou omissões da IA."""
-    series = table[col_schema.coluna]
-    if isinstance(series, pd.DataFrame):
-        series = series.iloc[:, 0]
-
-    unique_labels = list(
-        dict.fromkeys(
-            str(v).strip()
-            for v in series.dropna().tolist()
-            if str(v).strip() != ""
-        )
-    )
-    if len(unique_labels) > MAX_CATEGORICAL_PERIOD_LABELS:
-        col_schema.ordem_periodos = []
-        col_schema.confianca = "incerta"
-        return (
-            f"Coluna '{col_schema.coluna}' possui {len(unique_labels)} períodos distintos "
-            f"(acima do teto de {MAX_CATEGORICAL_PERIOD_LABELS} para ordenação via IA). "
-            "Altere o Tipo para 'data' ou escolha a regra de ordenação (Natural/Aparição)."
-        )
-
-    seen_in_ai: set[str] = set()
-    duplicate_labels: list[str] = []
-    existing_order: dict[str, PeriodOrderItem] = {}
-
-    for item in col_schema.ordem_periodos:
-        if item.rotulo in seen_in_ai:
-            if item.rotulo not in duplicate_labels:
-                duplicate_labels.append(item.rotulo)
-        else:
-            seen_in_ai.add(item.rotulo)
-            existing_order[item.rotulo] = item
-
-    reconciled: list[PeriodOrderItem] = []
-    unmapped_labels: list[str] = []
-    next_rank = max((item.ordem for item in existing_order.values()), default=0) + 1
-
-    for label in unique_labels:
-        if label in existing_order:
-            reconciled.append(existing_order[label])
-        else:
-            unmapped_labels.append(label)
-            reconciled.append(
-                PeriodOrderItem(rotulo=label, ordem=next_rank, eh_agregado=False)
-            )
-            next_rank += 1
-
-    reconciled.sort(key=lambda item: item.ordem)
-    for idx, item in enumerate(reconciled, start=1):
-        item.ordem = idx
-
-    col_schema.ordem_periodos = reconciled
-
-    issues: list[str] = []
-    if duplicate_labels:
-        issues.append(
-            f"rótulos duplicados retornados pela IA ({', '.join(duplicate_labels)})"
-        )
-    if unmapped_labels:
-        issues.append(
-            f"rótulos não mapeados pela IA ({', '.join(unmapped_labels[:5])})"
-        )
-
-    if issues:
-        col_schema.confianca = "incerta"
-        return (
-            f"Coluna '{col_schema.coluna}': "
-            + " e ".join(issues)
-            + ". Revise a ordem cronológica dos períodos abaixo."
-        )
-    return None
-
-
-def _natural_key(text: str) -> list[Any]:
-    """Ordenação alfanumérica neutra (números comparados como números). É só UM candidato."""
-    parts = re.split(r"(\d+)", str(text))
-    return [int(p) if p.isdigit() else p.lower() for p in parts]
-
-
-def _first_numeric_metric(table: pd.DataFrame, schema: SheetSchema, exclude: str) -> pd.Series | None:
-    names = [schema.metrica_principal] if schema.metrica_principal else []
-    names += [c.coluna for c in schema.colunas if c.tipo == "numerico"]
-    for name in names:
-        if name and name != exclude and name in table.columns:
-            nums = pd.to_numeric(table[name], errors="coerce")
-            if nums.notna().any():
-                return nums
-    return None
-
-
-def _gap_count(order: list[str], has_data: dict[str, bool]) -> int:
-    flags = [has_data.get(lbl, False) for lbl in order]
-    idx = [i for i, f in enumerate(flags) if f]
-    return 0 if len(idx) < 2 else sum(1 for f in flags[idx[0] : idx[-1] + 1] if not f)
-
-
-def _period_order_candidates(
-    table: pd.DataFrame, col_schema: ColumnSchema, schema: SheetSchema
-) -> dict[str, Any] | None:
-    """Gera ordens candidatas NEUTRAS (IA, alfanumérica, aparição) e mede quantos buracos cada uma
-    cria na série da métrica. Não decide nada: devolve evidência para o usuário confirmar."""
-    series = table[col_schema.coluna]
-    if isinstance(series, pd.DataFrame):
-        series = series.iloc[:, 0]
-    labels_all = series.astype(str).str.strip()
-    appearance = list(dict.fromkeys(l for l in labels_all if l and l.lower() != "nan"))
-    active_ai = [
-        it.rotulo
-        for it in sorted(col_schema.ordem_periodos, key=lambda i: i.ordem)
-        if not it.eh_agregado and it.rotulo in set(appearance)
-    ]
-    if len(active_ai) < 3:
-        return None
-    nums = _first_numeric_metric(table, schema, col_schema.coluna)
-    if nums is None:
-        return None
-    has_data = {str(k): bool(v) for k, v in (nums.fillna(0) != 0).groupby(labels_all).any().items()}
-    cands = {
-        "ia": active_ai,
-        "alfanumerica": sorted(active_ai, key=_natural_key),
-        "aparicao": [l for l in appearance if l in set(active_ai)],
-    }
-    gaps = {k: _gap_count(v, has_data) for k, v in cands.items()}
-    best = min(gaps, key=lambda k: gaps[k])
-    return {"candidatas": cands, "buracos": gaps, "melhor": best if gaps[best] < gaps["ia"] else "ia"}
-
-
-def _zero_block_alerts(table: pd.DataFrame, schema: SheetSchema) -> list[str]:
-    """Colunas numéricas com períodos INTEIROS de zeros exatos enquanto têm valores em outros
-    períodos: sinal genérico de 'dado não lançado'. Só avisa; quem decide é a IA/usuário."""
-    period_cols = [c.coluna for c in schema.colunas if c.tipo == "categorico" and c.papel == "periodo"]
-    if schema.coluna_data_principal in period_cols:
-        period_cols = [schema.coluna_data_principal]
-    if not period_cols or period_cols[0] not in table.columns:
-        return []
-    labels = table[period_cols[0]]
-    if isinstance(labels, pd.DataFrame):
-        labels = labels.iloc[:, 0]
-    labels = labels.astype(str).str.strip()
-    alerts = []
-    for c in schema.colunas:
-        if c.tipo != "numerico" or c.zero_e_ausente or c.coluna not in table.columns:
-            continue
-        nums = pd.to_numeric(table[c.coluna], errors="coerce")
-        if nums.notna().sum() == 0 or not (nums.fillna(0) != 0).any():
-            continue
-        per = nums.groupby(labels).agg(lambda s: bool(s.notna().any() and (s.fillna(0) == 0).all()))
-        zeros = [str(k) for k, v in per.items() if v]
-        if zeros:
-            alerts.append(
-                f"Coluna '{c.coluna}': {len(zeros)} período(s) com 100% de zeros exatos "
-                f"(ex.: {', '.join(zeros[:2])}) enquanto há valores em outros. Se zero aqui significa "
-                "'sem dado' e não zero real, marque 'Zero = ausente' na tabela."
-            )
-    return alerts
-
-
-def validate_schema_against_data(
-    table: pd.DataFrame,
-    schema: SheetSchema,
-) -> SchemaValidationResult:
-    """Valida o esquema inferido contra 100% dos registros reais da tabela."""
-    validated = schema.model_copy(deep=True)
-    alerts: list[str] = []
-    mixed_units: list[str] = []
-    order_candidates: dict[str, dict[str, Any]] = {}
-
-    for col_schema in validated.colunas:
-        if col_schema.coluna not in table.columns:
-            continue
-        series = table[col_schema.coluna]
-        if isinstance(series, pd.DataFrame):
-            series = series.iloc[:, 0]
-
-        # Normaliza campos de formato para colunas que não participam de cálculos/tempo (UX limpa)
-        is_period_cat = col_schema.tipo == "categorico" and col_schema.papel == "periodo"
-        if col_schema.tipo != "numerico" and not is_period_cat:
-            col_schema.papel = None
-        elif col_schema.tipo == "numerico" and col_schema.papel is None:
-            col_schema.papel = "metrica"
-
-        if col_schema.tipo != "numerico":
-            col_schema.formato_numero = "neutro"
-        if col_schema.tipo != "data":
-            col_schema.formato_data = "neutro"
-        if not is_period_cat:
-            col_schema.ordem_periodos = []
-
-        if col_schema.tipo == "data":
-            msg = _validate_date_column(series, col_schema)
-            if msg:
-                alerts.append(msg)
-        elif col_schema.tipo == "numerico":
-            msg = _validate_numeric_column(series, col_schema)
-            if msg:
-                alerts.append(msg)
-        elif is_period_cat:
-            msg = _sync_categorical_period_order(table, col_schema)
-            if msg:
-                alerts.append(msg)
-            cand = _period_order_candidates(table, col_schema, validated)
-            if cand:
-                order_candidates[col_schema.coluna] = cand
-                if cand["melhor"] != "ia":
-                    col_schema.confianca = "incerta"
-                    alerts.append(
-                        f"Coluna '{col_schema.coluna}': a ordem da IA deixa {cand['buracos']['ia']} buraco(s) "
-                        f"no meio da série de dados; a ordem '{cand['melhor']}' deixa "
-                        f"{cand['buracos'][cand['melhor']]}. Escolha a ordem correta antes de calcular."
-                    )
-
-        unit_warning = _detect_mixed_units(series, col_schema.coluna)
-        if unit_warning:
-            mixed_units.append(unit_warning)
-
-    alerts.extend(_zero_block_alerts(table, validated))
-    uncertain = [
-        c.coluna
-        for c in validated.colunas
-        if (c.tipo in ("numerico", "data") or (c.tipo == "categorico" and c.papel == "periodo"))
-        and c.confianca in ("baixa", "incerta")
-    ]
-    return SchemaValidationResult(
-        schema_validado=validated,
-        alertas_validacao=alerts,
-        colunas_incertas=uncertain,
-        avisos_unidades_mistas=mixed_units,
-        ordens_candidatas=order_candidates,
-    )
-
-
-def check_schema_ready_for_analysis(
-    schema: SheetSchema,
-    table: pd.DataFrame | None = None,
-) -> tuple[bool, list[str]]:
-    """Gatekeeper: verifica se todas as colunas de cálculo e tempo estão livres de ambiguidade."""
-    blockers: list[str] = []
-    for col in schema.colunas:
-        is_period_cat = col.tipo == "categorico" and col.papel == "periodo"
-        if col.tipo not in ("numerico", "data") and not is_period_cat:
-            continue
-
-        if col.confianca in ("baixa", "incerta"):
-            blockers.append(
-                f"Coluna '{col.coluna}' ainda está marcada como '{col.confianca}'."
-            )
-
-        if table is not None and col.coluna in table.columns:
-            series = table[col.coluna]
-            if isinstance(series, pd.DataFrame):
-                series = series.iloc[:, 0]
-            if col.tipo == "data" and col.formato_data == "neutro":
-                ev = inspect_date_series_evidence(series)
-                if ev["has_slash_dates"]:
-                    blockers.append(
-                        f"Coluna '{col.coluna}': defina Formato Data (DMY ou MDY) em vez de 'neutro'."
-                    )
-            elif col.tipo == "numerico" and col.formato_numero == "neutro":
-                ev = inspect_numeric_series_evidence(series)
-                if ev["has_ambiguous_sep"]:
-                    blockers.append(
-                        f"Coluna '{col.coluna}': defina Formato Número (BR ou US) em vez de 'neutro'."
-                    )
-
-    return len(blockers) == 0, blockers
 </file>
 
 </files>

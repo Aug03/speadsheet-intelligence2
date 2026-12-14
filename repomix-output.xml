@@ -250,13 +250,6 @@ def test_period_order_catches_unmapped_and_duplicate_labels():
     assert "Safra" in res.colunas_incertas
 </file>
 
-<file path=".env.example">
-OPENAI_API_KEY=cole_sua_chave_localmente
-OPENAI_MODEL=gpt-5.4-mini
-OPENAI_SCHEMA_MODEL=gpt-5.4-nano
-OPENAI_REPORT_MODEL=gpt-5.4-mini
-</file>
-
 <file path=".gitignore">
 .venv/
 __pycache__/
@@ -580,7 +573,7 @@ def _strip_number(title: str) -> str:
     return re.sub(r"^\d+\.\s*", "", title)
 
 
-def select_and_render(report: AnalysisReport, max_charts: int = 3) -> list[tuple[str, bytes]]:
+def select_and_render(report: AnalysisReport, max_charts: int = 4) -> list[tuple[str, bytes]]:
     legacy = _build_legacy_charts(report)
     plt.rcParams.update({"font.sans-serif": "DejaVu Sans"})
     ctx = _build_ctx(report)
@@ -1185,6 +1178,13 @@ python-dotenv>=1.0,<2.0
 matplotlib>=3.8,<4.0
 fpdf2>=2.8,<3.0
 pytest>=8.0,<9.0
+</file>
+
+<file path=".env.example">
+OPENAI_API_KEY=cole_sua_chave_localmente
+OPENAI_MODEL=gpt-5.4-mini
+OPENAI_SCHEMA_MODEL=gpt-5.4-nano
+OPENAI_REPORT_MODEL=gpt-5.4-mini
 </file>
 
 <file path="analyzer.py">
@@ -2306,8 +2306,8 @@ Aplicação local em Streamlit para análise de planilhas corporativas (`.xlsx`,
    - Nunca soma `percentual`, `preco` ou `metrica` (em KPIs, rankings ou séries temporais).
    - Isola todas as irregularidades estruturais da planilha (nulos, duplicatas, erros de fórmula, unidades mistas) exclusivamente na aba de diagnóstico do Dashboard.
 5. **Relatório Executivo Visual & Catálogo de Gráficos (`executive_report.py` + `charts_catalog.py`):**
-   - Gera um **bloco único de 4 a 6 descobertas principais no topo da Página 1** usando templates com placeholders (`{v1}`, `{v2}`) interpolados deterministicamente do JSON, com formatação pt-BR e auditoria de entidade (`entidade` × `caminho_json`).
-   - Seleciona e renderiza automaticamente até **3 gráficos** (0 tokens) dentre 9 modelos disponíveis conforme o perfil estatístico dos dados (série temporal, realizados vs. comparativo, contribuição para variação, rankings, Pareto, composição temporal, matriz cruzada, dispersão e distribuição).
+   - Gera um **bloco único de 4 a 6 descobertas principais no topo da Página 1** com auditoria numérica determinística contra os indicadores calculados em pt-BR.
+   - Seleciona e renderiza automaticamente até **4 gráficos** (0 tokens) dentre 9 modelos disponíveis conforme o perfil estatístico dos dados (série temporal, realizados vs. comparativo, contribuição para variação, rankings, Pareto, composição temporal, matriz cruzada, dispersão e distribuição).
 
 ## Instalação e Execução
 
@@ -2318,7 +2318,7 @@ pip install -r requirements.txt
 copy .env.example .env
 # Preencha OPENAI_API_KEY no arquivo .env
 
-pytest -v
+python -m pytest -v
 python check_api.py
 streamlit run app.py
 </file>
@@ -2355,12 +2355,6 @@ from openai import APIConnectionError, APIError, AuthenticationError, OpenAI, Ra
 from pydantic import BaseModel, Field, ValidationError
 
 from data_processor import FORMULA_ERROR_PATTERN
-
-load_dotenv()
-
-MAX_CATEGORICAL_PERIOD_LABELS = 60
-
-# Adicione logo após MAX_CATEGORICAL_PERIOD_LABELS = 60 em schema_inference.py
 
 load_dotenv()
 
@@ -3304,9 +3298,7 @@ from executive_report import (
     AuditedExecutiveReport,
     ExecutiveFindingItem,
     ExecutiveReportContent,
-    MetricReference,
-    _resolve_and_audit_findings,
-    format_pt_br_value,
+    _audit_report_numbers,
     generate_executive_report_pdf,
 )
 from schema_inference import ColumnSchema, PeriodOrderItem, SheetSchema
@@ -3439,27 +3431,14 @@ def test_categorical_period_excludes_aggregates_and_preserves_gaps_as_none():
     assert "conversoes" not in rep_dict
     assert "avisos_qualidade" not in rep_dict
 
-    # Gera PDF completo com os 3 gráficos compostos
+    # Gera PDF completo com os gráficos selecionados
     audited = AuditedExecutiveReport(
         conteudo=ExecutiveReportContent(
             titulo_relatorio="Analise Comercial",
             descobertas=[
                 ExecutiveFindingItem(
                     titulo="Crescimento no segundo mes",
-                    texto_template="A receita subiu para {v1} em 25/26-02-ABR ({v2}).",
-                    referencias=[
-                        MetricReference(
-                            id="v1",
-                            caminho_json="indicadores.serie_temporal.periodos[1].valor",
-                            entidade="25/26-02-ABR",
-                            formato="quantidade",
-                        ),
-                        MetricReference(
-                            id="v2",
-                            caminho_json="indicadores.serie_temporal.variacao_ultimo_periodo_percentual",
-                            formato="percentual",
-                        ),
-                    ],
+                    texto="A receita subiu para 150 em 25/26-02-ABR (50,0%).",
                 )
             ],
         ),
@@ -3553,7 +3532,7 @@ def test_non_computational_columns_never_block_gatekeeper():
     assert report.indicadores["metricas"][0]["total"] == 1200
 
 
-def test_resolve_and_audit_interpolates_pt_br_and_enforces_entity_binding():
+def test_audit_report_numbers_validates_pt_br_and_catches_hallucinations():
     payload = {
         "resumo": {"registros": 450},
         "indicadores": {
@@ -3563,7 +3542,6 @@ def test_resolve_and_audit_interpolates_pt_br_and_enforces_entity_binding():
                     "coluna": "Segmento",
                     "principais": [
                         {"categoria": "Posto Revendedor", "valor": 1394914200, "participacao_percentual": 78.6},
-                        {"categoria": "Consumidor Final", "valor": 379785800, "participacao_percentual": 21.4},
                     ],
                 }
             ],
@@ -3576,78 +3554,30 @@ def test_resolve_and_audit_interpolates_pt_br_and_enforces_entity_binding():
         descobertas=[
             ExecutiveFindingItem(
                 titulo="Desempenho e Concentracao",
-                texto_template=(
-                    "Volume total de {v1} em {v2} registros, com alta concentracao em "
-                    "Posto Revendedor ({v3}) e retracao recente de {v4}."
+                texto=(
+                    "Volume total de 1,77 bilhão em 450 registros, com alta concentracao em "
+                    "Posto Revendedor (78,6%) e retracao recente de -14,9%."
                 ),
-                referencias=[
-                    MetricReference(
-                        id="v1",
-                        caminho_json="indicadores.metricas[0].total",
-                        entidade="Volume",
-                        formato="quantidade",
-                    ),
-                    MetricReference(id="v2", caminho_json="resumo.registros", formato="inteiro"),
-                    MetricReference(
-                        id="v3",
-                        caminho_json="indicadores.por_categoria[0].principais[0].participacao_percentual",
-                        entidade="Posto Revendedor",
-                        formato="percentual",
-                    ),
-                    MetricReference(
-                        id="v4",
-                        caminho_json="indicadores.serie_temporal.variacao_ultimo_periodo_percentual",
-                        formato="percentual",
-                    ),
-                ],
             )
         ],
     )
-    rendered, ok, missing, probs = _resolve_and_audit_findings(valid_content, payload)
+    rendered, ok, missing, probs = _audit_report_numbers(valid_content, payload)
     assert ok is True, probs
     assert not missing and not probs
-    assert rendered[0]["texto"] == (
-        "Volume total de 1,77 bilhão em 450 registros, com alta concentracao em "
-        "Posto Revendedor (78,6%) e retracao recente de -14,9%."
-    )
-    assert format_pt_br_value(1_774_700, "quantidade") == "1,77M"
+    assert len(rendered) == 1
 
-    # Bloqueia número pertencente a 'Consumidor Final' quando atribuído a 'Posto Revendedor'
-    wrong_entity = ExecutiveReportContent(
-        titulo_relatorio="Teste Entidade Trocada",
-        descobertas=[
-            ExecutiveFindingItem(
-                titulo="Atribuicao errada",
-                texto_template="Posto Revendedor responde por {v1} do total.",
-                referencias=[
-                    MetricReference(
-                        id="v1",
-                        caminho_json="indicadores.por_categoria[0].principais[1].participacao_percentual",
-                        entidade="Posto Revendedor",
-                        formato="percentual",
-                    )
-                ],
-            )
-        ],
-    )
-    _, ok2, _, probs2 = _resolve_and_audit_findings(wrong_entity, payload)
-    assert ok2 is False
-    assert any("Consumidor Final" in p for p in probs2)
-
-    # Bloqueia número literal solto no texto sem referência ao JSON
     stray_num = ExecutiveReportContent(
         titulo_relatorio="Teste Chute",
         descobertas=[
             ExecutiveFindingItem(
                 titulo="Numero solto",
-                texto_template="O faturamento atingiu 999999 no periodo.",
-                referencias=[],
+                texto="O faturamento atingiu 999.999 no periodo.",
             )
         ],
     )
-    _, ok3, missing3, _ = _resolve_and_audit_findings(stray_num, payload)
-    assert ok3 is False
-    assert missing3 == [999999.0]
+    _, ok2, missing2, _ = _audit_report_numbers(stray_num, payload)
+    assert ok2 is False
+    assert missing2 == [999999.0]
 
 
 # ---------------------------------------------------------------------------
@@ -3727,7 +3657,7 @@ Fluxo rigoroso em 5 etapas:
 3. Portão Bloqueante de Confirmação (`st.form` + gatekeeper matemático: nenhum cálculo
    roda antes da confirmação explícita e resolução de ambiguidades).
 4. Motor Analítico + Dashboard em 3 Abas (irregularidades estruturais isoladas na Aba 2).
-5. Relatório Executivo Visual em PDF (3 gráficos compostos + bullets auditados).
+5. Relatório Executivo Visual em PDF (gráficos orientados aos dados + bullets com auditoria numérica).
 """
 from __future__ import annotations
 
@@ -4538,7 +4468,7 @@ st.divider()
 st.header("5. Relatório Executivo Visual (PDF)")
 st.caption(
     "Gera um relatório executivo unificado com as principais descobertas no topo "
-    "(valores interpolados diretamente do JSON e validados por entidade) seguidas pelos gráficos."
+    "(com auditoria numérica contra os indicadores calculados) seguidas pelos gráficos."
 )
 
 exec_cache_key = f"v2_exec:{triage_sig}:{hash(report.to_report_json(indent=None))}"
@@ -4556,7 +4486,7 @@ with rep_b2:
         run_exec_report = True
 
 if run_exec_report:
-    with st.spinner("Gerando descobertas, interpolando métricas e auditando entidades..."):
+    with st.spinner("Gerando descobertas executivas e auditando números..."):
         try:
             report_usage = {}
             audited = generate_executive_report(
@@ -4578,13 +4508,13 @@ if exec_cache_key in st.session_state:
     audited = st.session_state[exec_cache_key]
     if audited.auditoria_aprovada:
         st.success(
-            "Auditoria aprovada: 100% dos valores foram extraídos do JSON e conferem com as entidades citadas."
+            "Auditoria numérica aprovada: os valores citados conferem com os indicadores calculados."
         )
     else:
         details = audited.problemas_auditoria or [
             f"valores não encontrados: {', '.join(str(n) for n in audited.numeros_nao_encontrados)}"
         ]
-        st.warning("Auditoria numérica/entidade reprovada: " + " | ".join(details))
+        st.warning("Auditoria numérica: " + " | ".join(details))
 
     md_text = format_executive_report_markdown(audited)
     st.markdown(md_text)
@@ -4602,16 +4532,15 @@ if exec_cache_key in st.session_state:
 """Relatório Executivo Visual (Descobertas Unificadas no Topo + Gráficos) em PDF.
 
 Princípios do spreadsheet-intelligence2:
-- Envia à IA APENAS `report.to_report_dict()` (estatísticas limpas dos dados, sem ruído
-  estrutural da planilha como nulos, conversões ou linhas duplicadas).
+- Envia à IA APENAS o payload compacto de `report.to_report_dict()` (estatísticas limpas
+  dos dados, sem ruído estrutural da planilha como nulos, conversões ou linhas duplicadas).
 - Proíbe recomendações de limpeza/formatação de planilha e proíbe citar colunas vazias de
   contexto; exige nomear as categorias dominantes e seus pesos reais.
 - Unifica síntese e inferências em um único bloco coeso no topo da Página 1 (antes dos
   gráficos), seguido pelos gráficos que endossam as descobertas.
-- Fidelidade numérica e de entidade determinística: a IA retorna frases-template com
-  placeholders (`{v1}`, `{v2}`) + referências exatas ao JSON (`caminho_json`, `entidade`,
-  `formato`), e o código Python valida a posse do dado pela entidade citada, extrai o
-  valor real e formata no padrão pt-BR sem inventar unidades físicas/monetárias.
+- Auditoria numérica determinística: o código Python extrai todos os números escritos nas
+  descobertas (suportando pt-BR e sufixos %, k, M, B) e verifica se existem nos indicadores
+  calculados, bloqueando alucinações numéricas sem inventar unidades físicas/monetárias.
 """
 from __future__ import annotations
 
@@ -4898,7 +4827,7 @@ def generate_executive_report(
     api_key: str | None = None,
     usage_sink: dict[str, Any] | None = None,
 ) -> AuditedExecutiveReport:
-    """Gera descobertas executivas unificadas, resolve valores do JSON e audita entidades."""
+    """Gera descobertas executivas unificadas e audita os números citados contra o JSON."""
     resolved_model = (
         model
         or os.getenv("OPENAI_REPORT_MODEL")
@@ -4958,7 +4887,7 @@ def generate_executive_report(
             "A IA não retornou um relatório estruturado válido."
         )
 
-    rendered, approved, ungrounded, problems = _resolve_and_audit_findings(
+    rendered, approved, ungrounded, problems = _audit_report_numbers(
         parsed, payload
     )
     return AuditedExecutiveReport(
@@ -4974,7 +4903,7 @@ def format_executive_report_markdown(audited: AuditedExecutiveReport) -> str:
     """Formata o relatório unificado em Markdown para exibição na interface."""
     c = audited.conteudo
     items = audited.descobertas_renderizadas or [
-        {"titulo": d.titulo, "texto": d.texto_template} for d in c.descobertas
+        {"titulo": d.titulo, "texto": d.texto} for d in c.descobertas
     ]
     lines = [
         f"### {c.titulo_relatorio}",
@@ -5445,7 +5374,7 @@ def generate_executive_report_pdf(
 
     # Bloco Único no Topo da Página 1 (antes dos gráficos)
     items = audited.descobertas_renderizadas or [
-        {"titulo": d.titulo, "texto": d.texto_template} for d in c.descobertas
+        {"titulo": d.titulo, "texto": d.texto} for d in c.descobertas
     ]
     pdf.set_font("Helvetica", "B", 10.5)
     pdf.set_text_color(30, 58, 138)

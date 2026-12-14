@@ -19,7 +19,7 @@ Aplicação local em Streamlit para análise de planilhas corporativas (`.xlsx`,
    - Isola todas as irregularidades estruturais da planilha (nulos, duplicatas, erros de fórmula, unidades mistas) exclusivamente na aba de diagnóstico do Dashboard.
 5. **Relatório Executivo Visual & Catálogo de Gráficos (`executive_report.py` + `charts_catalog.py`):**
    - Gera um **bloco único de 4 a 6 descobertas principais no topo da Página 1** com auditoria numérica determinística contra os indicadores calculados em pt-BR.
-   - Seleciona e renderiza automaticamente até **3 gráficos** (0 tokens) dentre 9 modelos disponíveis conforme o perfil estatístico dos dados (série temporal, realizados vs. comparativo, contribuição para variação, rankings, Pareto, composição temporal, matriz cruzada, dispersão e distribuição).
+   - Seleciona e renderiza automaticamente até **4 gráficos** (0 tokens) dentre 9 modelos disponíveis conforme o perfil estatístico dos dados (série temporal, realizados vs. comparativo, contribuição para variação, rankings, Pareto, composição temporal, matriz cruzada, dispersão e distribuição).
 
 ## Instalação e Execução
 
@@ -30,6 +30,6 @@ pip install -r requirements.txt
 copy .env.example .env
 # Preencha OPENAI_API_KEY no arquivo .env
 
-pytest -v
+python -m pytest -v
 python check_api.py
 streamlit run app.py

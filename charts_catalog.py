@@ -311,7 +311,7 @@ def _strip_number(title: str) -> str:
     return re.sub(r"^\d+\.\s*", "", title)
 
 
-def select_and_render(report: AnalysisReport, max_charts: int = 3) -> list[tuple[str, bytes]]:
+def select_and_render(report: AnalysisReport, max_charts: int = 4) -> list[tuple[str, bytes]]:
     legacy = _build_legacy_charts(report)
     plt.rcParams.update({"font.sans-serif": "DejaVu Sans"})
     ctx = _build_ctx(report)
